@@ -1,0 +1,21 @@
+# settings: .env holds your wallet address and market list (never a key, but still yours)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+node_modules/
+dist/
+
+# the signer page's discovery file and token (npm run approve / npm run signer)
+.signer.json
+.signer-token
+
+# local records: wallet addresses, transaction hashes, the bot's reasoning.
+# The cloud workflow commits the reports and the queue on purpose (git add -f), so each run sees the last.
+*.log
+*.jsonl
+.passes/
+.queue/
+.trade-logs/

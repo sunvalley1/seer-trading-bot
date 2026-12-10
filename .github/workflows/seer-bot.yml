@@ -1,0 +1,170 @@
+# The Seer trading bot in the cloud (CLOUD.md explains the setup).
+#
+# Twice a day:
+#   1. "research": the AI reads your markets, forms its own estimate and queues the trades it would make.
+#      This job has NO wallet key: whatever the AI reads or runs, it cannot send anything.
+#   2. "finish": no AI here. In budget mode it sends the queued trades from the bot wallet, within MAX_TRADE and
+#      MAX_DAILY. In approve mode it opens an issue listing them, and you approve them from your computer
+#      (`npm run approve`), confirming each one in your own browser wallet.
+# The reports, the queue and the spending record are committed back to this repository, so each run knows the last.
+#
+# Settings live in Settings > Secrets and variables > Actions (CLOUD.md, step 2 and 3), never in this file.
+
+name: Seer bot
+
+on:
+  schedule:
+    # 08:17 and 20:17 UTC. Change to suit; minutes off the hour start more reliably on GitHub.
+    - cron: "17 8,20 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write # to save the bot's record (reports, queue, spending) to this repository
+  issues: write # approve mode: an issue lists the trades waiting for you
+
+concurrency:
+  group: seer-bot
+  cancel-in-progress: false
+
+env:
+  BOT_MODE: ${{ vars.BOT_MODE || 'approve' }}
+  CHAIN_ID: ${{ vars.CHAIN_ID || '100' }}
+  LIQUIDITY_WALLET: ${{ vars.LIQUIDITY_WALLET }}
+  PASS_MARKET_LIST: ${{ vars.PASS_MARKET_LIST }}
+  BANKROLL_MAX: ${{ vars.BANKROLL_MAX || '20' }}
+  MAX_TRADE: ${{ vars.MAX_TRADE || '5' }}
+  MAX_DAILY: ${{ vars.MAX_DAILY || '10' }}
+  RPC_URL: ${{ vars.RPC_URL }}
+  PASS_TIMEOUT_MIN: ${{ vars.PASS_TIMEOUT_MIN || '40' }}
+  FORCE_COLOR: "0"
+
+jobs:
+  # A repository without the settings (the template itself, or a new copy) does nothing on its schedule;
+  # a manual run there says what is missing instead.
+  not-set-up:
+    name: Settings missing
+    if: github.event_name == 'workflow_dispatch' && !(vars.LIQUIDITY_WALLET && vars.PASS_MARKET_LIST)
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "::error::Set the repository variables LIQUIDITY_WALLET and PASS_MARKET_LIST first (CLOUD.md, step 2)."
+          exit 1
+
+  research:
+    name: Research (the AI; no wallet key in this job)
+    if: vars.LIQUIDITY_WALLET && vars.PASS_MARKET_LIST
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      started: ${{ steps.start.outputs.at }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Check the settings
+        run: |
+          if [ -z "$LIQUIDITY_WALLET" ] || [ -z "$PASS_MARKET_LIST" ]; then
+            echo "::error::Set the repository variables LIQUIDITY_WALLET and PASS_MARKET_LIST first (CLOUD.md, step 2)."
+            exit 1
+          fi
+          npm run -s whoami
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code
+      - id: start
+        run: echo "at=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" >> "$GITHUB_OUTPUT"
+      - name: Research pass
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          PASS_COMMAND: ${{ vars.PASS_COMMAND || 'claude -p --allowedTools Bash,Read,Grep,Glob,WebFetch,WebSearch,Write' }}
+        run: |
+          # whichever of the two you set; an empty one would hide the other
+          [ -n "$ANTHROPIC_API_KEY" ] || unset ANTHROPIC_API_KEY
+          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || unset CLAUDE_CODE_OAUTH_TOKEN
+          if [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+            echo "::error::Add the secret CLAUDE_CODE_OAUTH_TOKEN (from 'claude setup-token') or ANTHROPIC_API_KEY (CLOUD.md, step 3)."
+            exit 1
+          fi
+          npm run pass
+      - name: Hand the pass to the next job
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pass
+          path: |
+            .passes/*/report.md
+            .passes/*/result.json
+            .queue/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+  finish:
+    name: Finish (send within limits, or ask you)
+    needs: research
+    if: always() && needs.research.result != 'cancelled' && needs.research.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the whole history, so saving the record can rebase onto anything pushed meanwhile
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Get the pass
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: pass
+          path: .
+
+      # budget mode: the only place the bot key exists, and no AI runs here
+      - name: Send the trades (budget mode)
+        if: env.BOT_MODE == 'budget' && needs.research.result == 'success'
+        env:
+          PRIVATE_KEY: ${{ secrets.BOT_PRIVATE_KEY }}
+          LIQUIDITY_SIGNER: key
+          STARTED: ${{ needs.research.outputs.started }}
+        run: npm run queue -- execute --yes --chain "$CHAIN_ID" --queued-since "$STARTED" --max-age-min 150
+      - name: Collect resolved markets (budget mode)
+        if: env.BOT_MODE == 'budget' && needs.research.result != 'success'
+        env:
+          PRIVATE_KEY: ${{ secrets.BOT_PRIVATE_KEY }}
+          LIQUIDITY_SIGNER: key
+        run: npm run queue -- redeem --yes --chain "$CHAIN_ID"
+
+      # approve mode: nothing is sent; an issue tells you what waits
+      - name: Ask you (approve mode)
+        if: env.BOT_MODE != 'budget' && needs.research.result == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          npm run -s queue -- note --chain "$CHAIN_ID" > "$RUNNER_TEMP/note.md"
+          gh label create seer-bot --color 7d33ff --description "Trades waiting for your approval" --force > /dev/null 2>&1 || true
+          for n in $(gh issue list --label seer-bot --state open --json number --jq '.[].number'); do
+            gh issue close "$n" --comment "Replaced by the bot's newer pass." > /dev/null || true
+          done
+          if [ -s "$RUNNER_TEMP/note.md" ]; then
+            gh issue create --label seer-bot --title "Seer bot: trades waiting for your approval ($(date -u '+%d %b %H:%M') UTC)" --body-file "$RUNNER_TEMP/note.md"
+          else
+            echo "The bot decided no trade this time."
+          fi
+
+      - name: Save the record to this repository
+        if: always()
+        run: |
+          shopt -s nullglob
+          files=(.passes/*/report.md .passes/*/result.json .queue/*.jsonl)
+          [ ${#files[@]} -gt 0 ] && git add -f "${files[@]}"
+          if git diff --cached --quiet; then echo "nothing new to save"; exit 0; fi
+          git config user.name "seer-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "Seer bot: pass of $(date -u '+%Y-%m-%d %H:%M') UTC"
+          git pull -q --rebase --autostash || true
+          git push -q

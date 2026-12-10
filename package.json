@@ -1,0 +1,43 @@
+{
+  "name": "seer-trading-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "An AI trading bot for Seer prediction markets on Gnosis: it researches a market, forms its own estimate, and trades only where it has an edge. Runs on Windows or in GitHub Actions; you approve every trade, or give it a small budget.",
+  "type": "module",
+  "scripts": {
+    "setup": "tsx src/setup.ts",
+    "approve": "tsx src/approve.ts",
+    "wallet": "tsx src/wallet.ts",
+    "whoami": "tsx src/whoami.ts",
+    "scan": "tsx src/scan.ts",
+    "market": "tsx src/market-report.ts",
+    "odds": "tsx src/odds.ts",
+    "plan": "tsx src/trade-plan.ts",
+    "fleet": "tsx src/fleet.ts",
+    "trade": "tsx src/trade-run.ts",
+    "unwind": "tsx src/unwind.ts",
+    "queue": "tsx src/queue.ts",
+    "pass": "tsx src/pass.ts",
+    "cycle": "tsx src/cycle.ts",
+    "watch": "tsx src/watch-liquidity.ts",
+    "portfolio": "tsx src/portfolio.ts",
+    "redeem": "tsx src/redeem.ts",
+    "signer": "tsx src/signer.ts",
+    "unstick": "tsx src/unstick.ts",
+    "verify-dex": "tsx src/verify-dex.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "dotenv": "^17.4.2",
+    "viem": "^2.56.3"
+  },
+  "devDependencies": {
+    "@types/node": "^26.4.1",
+    "tsx": "^4.23.13",
+    "typescript": "^7.0.2"
+  }
+}
