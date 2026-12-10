@@ -19,3 +19,6 @@ dist/
 .passes/
 .queue/
 .trade-logs/
+
+# Netlify CLI state (the page in site/ is deployed with `netlify deploy --dir site --prod`)
+.netlify/
