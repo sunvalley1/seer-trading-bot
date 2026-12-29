@@ -1,4 +1,4 @@
-# settings: .env holds your wallet address and market list (never a key, but still yours)
+# settings: .env holds your limits, and your wallet's address in approve mode (never a key, but still yours)
 .env
 .env.*
 !.env.example
@@ -8,9 +8,8 @@
 node_modules/
 dist/
 
-# the signer page's discovery file and token (npm run approve / npm run signer)
+# where the signer page was, and its token: an older version wrote that down here
 .signer.json
-.signer-token
 
 # local records: wallet addresses, transaction hashes, the bot's reasoning.
 # The cloud workflow commits the reports and the queue on purpose (git add -f), so each run sees the last.
@@ -19,6 +18,11 @@ dist/
 .passes/
 .queue/
 .trade-logs/
+# the agents' own folders: wallet addresses, reports, queues
+/agents/
+# the markets this bot trades (and the half-written copy of a change), and the sign that it is stopped
+/markets.json*
+/.stopped
 
 # Netlify CLI state (the page in site/ is deployed with `netlify deploy --dir site --prod`)
 .netlify/

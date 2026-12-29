@@ -1,5 +1,5 @@
 /**
- * `npm run scan -- "zcash|NU7" [--chain 10] [--all]`
+ * `npm run scan -- "<words of the question>" [--chain 10] [--all]`
  *
  * Which markets matching a pattern can actually be traded right now.
  *
@@ -7,68 +7,93 @@
  * stay stale for hours after the money has left, and an outcome pool that has been drained keeps its last
  * sqrt price forever - so a dead market still shows a plausible-looking price and a four-figure liquidity
  * number. The only trustworthy signal is the pool's own `liquidity`, read from the pool. That is what this
- * scans for, and it is the first thing to run before spending research effort on a market.
+ * scans for, and it is the first thing to run before spending research effort on a market. A market that is
+ * settled, or that hangs on an outcome which did not happen, is no candidate either, whatever its pools hold.
  *
  * Read-only.
  */
-import { formatUnits } from "viem";
-import { parseArgs } from "./args.js";
+import "./env.js";
+import { formatUnits, getAddress } from "viem";
+import { chainArg, wordsArg } from "./args.js";
 import { getPublicClient } from "./clients.js";
-import { parseChainId } from "./config.js";
-import { readOutcomePool } from "./dex.js";
-import { marketUrl, searchSeerMarkets } from "./seer-api.js";
-import { readMarket } from "./market-view.js";
+import { answerLine, outcomeName, pathLine } from "./describe.js";
+import { readOrEnd } from "./estimate.js";
+import { fmtAmount } from "./futarchy.js";
+import { wordsOf } from "./kinds.js";
+import { marketLink, refParts } from "./market-ref.js";
+import { quoted } from "./names.js";
+import { plainWords, searchSeerMarkets } from "./seer-api.js";
+import { readSnapshots, whyNoNew, type MarketSnapshot, type Snapshot } from "./snapshot.js";
+import { count } from "./words.js";
 
-const args = parseArgs(process.argv.slice(2));
-const pattern = args._.join(" ").trim();
+const args = readOrEnd({ flags: ["all"], values: [] }, Infinity);
+const pattern = args._.join(" ").trim(), one = refParts(pattern);
 if (!pattern) {
-  console.error('usage: npm run scan -- "<regex over market names>" [--chain 10] [--all]');
-  console.error('       e.g. npm run scan -- "zcash|NU7|ZEC" --chain 10');
+  console.error('usage: npm run scan -- "<words of the question, or a regular expression>" [--chain 10] [--all]');
   process.exit(2);
 }
-const chainId = parseChainId(args.chain as string | undefined);
+if (one.link || one.address) {
+  console.error("scan looks for markets by the words of their questions. For one that you know already: npm run market -- <its link or address>");
+  process.exit(2);
+}
+const chainId = chainArg(args);
 const showAll = !!args.all;
 const client = getPublicClient(chainId, args.rpc as string | undefined);
 
-const markets = await searchSeerMarkets(new RegExp(pattern, "i"), { chainId });
-console.log("SCAN  /" + pattern + "/i  on chain " + chainId + "  -  " + markets.length + " market(s) match");
+const words = wordsArg(pattern);
+if (!plainWords(words)) console.log("Reading the names of all markets on this chain. On a slow line that takes a minute or two; plain words are quicker.");
+const markets = await searchSeerMarkets(words, { chainId }).catch((e: Error) => {
+  console.error("The names of the markets come from Seer's website, and it could not be read: " + e.message.replace(/\.$/, "") + ". Try again in a few minutes.");
+  process.exit(1);
+});
+console.log("SCAN  " + words + "  on chain " + chainId + "  -  " + count(markets.length, "market") + " " + (markets.length === 1 ? "matches" : "match"));
 console.log("");
+if (!markets.length) {
+  // whoever takes it for a search engine would believe that there is nothing on the topic
+  console.log('No market on this chain has exactly that in its name. One word finds more than several in a row, and "one|another" finds either.');
+  process.exit(0);
+}
 
-const live: Array<{ name: string; url: string; id: string; depth: string; liq: number }> = [];
+const live: MarketSnapshot[] = [];
 const dead: string[] = [];
 /** Markets whose state could NOT be established. Never folded into `dead`: "the RPC failed" is not "no liquidity". */
 const unknown: string[] = [];
 
-for (const m of markets) {
+/** So many are read together. */
+const PART = 60;
+for (let i = 0; i < markets.length; i += PART) {
+  const some = markets.slice(i, i + PART);
+  let seen: Array<Snapshot | Error>;
   try {
-    const info = await readMarket(client, chainId, m.id);
-    let total = 0n;
-    const cells: string[] = [];
-    for (const [i, token] of info.wrappedTokens.entries()) {
-      const p = await readOutcomePool(client, chainId, i, info.outcomes[i] ?? "?", token, info.collateralToken);
-      total += p.liquidity;
-      if (!p.exists) cells.push((info.outcomes[i] ?? "?").slice(0, 14) + " no pool");
-      else if (p.liquidity === 0n) cells.push((info.outcomes[i] ?? "?").slice(0, 14) + " DRAINED");
-      else cells.push((info.outcomes[i] ?? "?").slice(0, 14) + " " + (p.price ?? 0).toFixed(3) + " (" + Number(formatUnits(p.collateralBalance, 18)).toFixed(0) + " collat)");
-    }
-    if (total > 0n) live.push({ name: m.marketName, url: marketUrl(m), id: m.id, depth: cells.join(" | "), liq: m.liquidityUSD });
-    else dead.push(m.marketName.slice(0, 88) + "   (app.seer.pm still advertises $" + m.liquidityUSD.toFixed(0) + ")");
+    seen = await readSnapshots(client, chainId, some.map((m) => getAddress(m.id)));
   } catch (e) {
-    unknown.push(m.marketName.slice(0, 78) + "   [" + (e as Error).message.split("\n")[0].slice(0, 60) + "]");
+    unknown.push(...some.map((m) => quoted(m.marketName) + "   [" + (e as Error).message.split("\n")[0].slice(0, 100) + "]"));
+    continue;
   }
+  seen.forEach((s, k) => {
+    const why = s instanceof Error ? s.message : whyNoNew(s, false);
+    if (why === undefined) live.push(s as MarketSnapshot);
+    else dead.push(quoted(some[k].marketName) + "   " + why + (some[k].liquidityUSD >= 1 ? "   (app.seer.pm says it has $" + some[k].liquidityUSD.toFixed(0) + " in its pools)" : ""));
+  });
 }
 
-console.log("TRADEABLE (" + live.length + ") - at least one outcome pool has live liquidity");
-for (const l of live) {
+console.log("TRADEABLE (" + live.length + ") - a new position can be opened, and at least one outcome has a pool to trade in");
+for (const s of live) {
+  const path = pathLine(s.path);
   console.log("");
-  console.log("  " + l.name.slice(0, 104));
-  console.log("  " + l.url);
-  console.log("  " + l.id + "   " + l.depth);
+  console.log("  " + s.name.slice(0, 160));
+  console.log("  " + marketLink(chainId, s.market, "market"));
+  console.log("  " + wordsOf(s.path.levels[s.path.levels.length - 1]).short + (path ? "; " + path : ""));
+  if (answerLine(s)) console.log("    " + answerLine(s));
+  for (const b of s.boards) {
+    const best = b.best.flatMap((p, i) => (p ? [outcomeName(s, i) + " " + fmtAmount(p.price!, 3)] : [])), money = b.pools.flat().reduce((sum, p) => sum + Number(formatUnits(p.quoteBalance ?? 0n, p.quote.decimals)), 0);
+    if (best.length) console.log("    prices in " + (b.wholePath || path === undefined ? b.quote.symbol : "tokens of the market above") + ": " + best.slice(0, 10).join(" | ") + (best.length > 10 ? " | and " + (best.length - 10) + " more" : "") + "   (" + (money ? fmtAmount(money, 4) + " of that in the pools" : "how much is in the pools is not known") + ")");
+  }
 }
 console.log("");
-console.log("NOT TRADEABLE (" + dead.length + ") - every outcome pool drained, or no pool at all");
+console.log("NOT TRADEABLE (" + dead.length + ")");
 if (showAll) for (const d of dead) console.log("  " + d);
-else console.log("  (pass --all to list them)");
+else if (dead.length) console.log("  (pass --all to list them with the reason)");
 if (unknown.length) {
   console.log("");
   console.log("COULD NOT READ (" + unknown.length + ") - the RPC failed on these, so they are UNKNOWN, not dead. Re-run before concluding anything.");
@@ -77,3 +102,4 @@ if (unknown.length) {
 console.log("");
 console.log("Only the TRADEABLE list is worth researching. A drained pool keeps its last price, so a dead market");
 console.log("still shows a normal-looking quote - and the indexed liquidity figure can lag reality by hours.");
+process.exit(unknown.length && unknown.length === markets.length ? 1 : 0);

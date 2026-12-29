@@ -1,170 +1,215 @@
-# The Seer trading bot in the cloud (CLOUD.md explains the setup).
+# The Seer trading bot in the cloud (CLOUD.md explains how to set it up).
 #
-# Twice a day:
-#   1. "research": the AI reads your markets, forms its own estimate and queues the trades it would make.
-#      This job has NO wallet key: whatever the AI reads or runs, it cannot send anything.
-#   2. "finish": no AI here. In budget mode it sends the queued trades from the bot wallet, within MAX_TRADE and
-#      MAX_DAILY. In approve mode it opens an issue listing them, and you approve them from your computer
-#      (`npm run approve`), confirming each one in your own browser wallet.
-# The reports, the queue and the spending record are committed back to this repository, so each run knows the last.
+# Twice a day, and whenever you press "Run workflow":
+#   prepare    looks after the list of markets, and finds out which agents can trade now. No AI works in it.
+#   research   the AIs read about your markets and decide. This job knows no key of a wallet, and it cannot change this copy.
+#   finish     no AI again: checks what they decided, sends it from their wallets within the limits, or asks you, and saves the record.
 #
-# Settings live in Settings > Secrets and variables > Actions (CLOUD.md, step 2 and 3), never in this file.
+# You change nothing in this file. The settings are in Settings > Secrets and variables > Actions.
+#
+# For whoever changes it all the same: what comes from outside (the box, the secrets, the other jobs) reaches a script only through
+# "env", never by being written into it. What each step does is in src/cloud-prepare.ts, src/cloud-research.ts and src/cloud-finish.ts.
 
 name: Seer bot
 
 on:
-  schedule:
-    # 08:17 and 20:17 UTC. Change to suit; minutes off the hour start more reliably on GitHub.
-    - cron: "17 8,20 * * *"
   workflow_dispatch:
+    inputs:
+      market:
+        description: Paste a Seer market link here. Leave it empty to go on with the markets the bot has.
+        type: string
+        required: false
+  schedule:
+    # 08:17 and 20:17 UTC. Minutes off the hour start more reliably on GitHub.
+    - cron: "17 8,20 * * *"
 
-permissions:
-  contents: write # to save the bot's record (reports, queue, spending) to this repository
-  issues: write # approve mode: an issue lists the trades waiting for you
+# Each job gets what it needs, and no more.
+permissions: {}
 
+# One run at a time: two could spend the same dollars twice. The others wait for their turn, and none is dropped with its link.
 concurrency:
   group: seer-bot
   cancel-in-progress: false
+  queue: max
 
 env:
-  BOT_MODE: ${{ vars.BOT_MODE || 'approve' }}
-  CHAIN_ID: ${{ vars.CHAIN_ID || '100' }}
+  AGENTS: ${{ vars.AGENTS }}
   LIQUIDITY_WALLET: ${{ vars.LIQUIDITY_WALLET }}
-  PASS_MARKET_LIST: ${{ vars.PASS_MARKET_LIST }}
+  # in dollars, for each agent
   BANKROLL_MAX: ${{ vars.BANKROLL_MAX || '20' }}
   MAX_TRADE: ${{ vars.MAX_TRADE || '5' }}
   MAX_DAILY: ${{ vars.MAX_DAILY || '10' }}
+  MIN_TRADE: ${{ vars.MIN_TRADE || '0.50' }}
+  # in minutes, for each agent
+  PASS_TIMEOUT_MIN: ${{ vars.PASS_TIMEOUT_MIN || '25' }}
+  CHAIN_ID: ${{ vars.CHAIN_ID || '100' }}
   RPC_URL: ${{ vars.RPC_URL }}
-  PASS_TIMEOUT_MIN: ${{ vars.PASS_TIMEOUT_MIN || '40' }}
+  RPC_URL_1: ${{ vars.RPC_URL_1 }}
+  RPC_URL_10: ${{ vars.RPC_URL_10 }}
+  RPC_URL_100: ${{ vars.RPC_URL_100 }}
+  RPC_URL_8453: ${{ vars.RPC_URL_8453 }}
   FORCE_COLOR: "0"
 
 jobs:
-  # A repository without the settings (the template itself, or a new copy) does nothing on its schedule;
-  # a manual run there says what is missing instead.
-  not-set-up:
-    name: Settings missing
-    if: github.event_name == 'workflow_dispatch' && !(vars.LIQUIDITY_WALLET && vars.PASS_MARKET_LIST)
+  prepare:
+    name: Markets and wallets
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # saves the list of markets, the addresses of the wallets, and the ChatGPT sign-in (locked)
+    outputs:
+      go: ${{ steps.prepare.outputs.go }}
+      mode: ${{ steps.prepare.outputs.mode }}
+      passes: ${{ steps.prepare.outputs.passes }}
+      collect: ${{ steps.prepare.outputs.collect }}
+      started: ${{ steps.prepare.outputs.started }}
+      commit: ${{ steps.prepare.outputs.commit }}
+      trouble: ${{ steps.prepare.outputs.trouble }}
+    env:
+      MARKET: ${{ inputs.market }}
+      WANTED_MODE: ${{ vars.BOT_MODE }}
+      PASS_MARKET_LIST: ${{ vars.PASS_MARKET_LIST }}
+      # whether a secret is there, not what is in it
+      HAS_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' || secrets.ANTHROPIC_API_KEY != '' }}
+      HAS_CHATGPT: ${{ secrets.CODEX_AUTH_JSON != '' }}
+      HAS_CODEX_KEY: ${{ secrets.CODEX_API_KEY != '' || secrets.CODEX_ACCESS_TOKEN != '' }}
+      HAS_WALLETS: ${{ secrets.BOT_WALLETS != '' }}
+      HAS_KEY: ${{ secrets.BOT_PRIVATE_KEY != '' }}
+      # whether one of them stands among the variables by mistake, where nothing is hidden
+      NOT_HIDDEN_BOT_WALLETS: ${{ vars.BOT_WALLETS != '' }}
+      NOT_HIDDEN_BOT_PRIVATE_KEY: ${{ vars.BOT_PRIVATE_KEY != '' }}
+      NOT_HIDDEN_CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+      NOT_HIDDEN_ANTHROPIC_API_KEY: ${{ vars.ANTHROPIC_API_KEY != '' }}
+      NOT_HIDDEN_CODEX_AUTH_JSON: ${{ vars.CODEX_AUTH_JSON != '' }}
+      NOT_HIDDEN_CODEX_API_KEY: ${{ vars.CODEX_API_KEY != '' }}
+      NOT_HIDDEN_CODEX_ACCESS_TOKEN: ${{ vars.CODEX_ACCESS_TOKEN != '' }}
     steps:
-      - run: |
-          echo "::error::Set the repository variables LIQUIDITY_WALLET and PASS_MARKET_LIST first (CLOUD.md, step 2)."
-          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install the bot
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: The wallets of the agents
+        id: wallets
+        env:
+          BOT_WALLETS: ${{ secrets.BOT_WALLETS }}
+          BOT_PRIVATE_KEY: ${{ secrets.BOT_PRIVATE_KEY }}
+        run: npm run -s cloud -- wallets
+      - name: The ChatGPT sign-in
+        id: chatgpt
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+          GH_TOKEN: ${{ github.token }}
+        run: npm run -s cloud -- sign-in
+      - name: The markets, and who can trade now
+        id: prepare
+        env:
+          WALLETS: ${{ steps.wallets.outputs.wallets }}
+          WALLETS_PROBLEM: ${{ steps.wallets.outputs.problem }}
+          CHATGPT: ${{ steps.chatgpt.outputs.chatgpt }}
+          TROUBLE: ${{ steps.chatgpt.outputs.trouble }}
+          GH_TOKEN: ${{ github.token }}
+        run: npm run -s cloud -- prepare
 
   research:
-    name: Research (the AI; no wallet key in this job)
-    if: vars.LIQUIDITY_WALLET && vars.PASS_MARKET_LIST
+    name: The agents decide
+    needs: prepare
+    if: needs.prepare.outputs.passes != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    outputs:
-      started: ${{ steps.start.outputs.at }}
+    timeout-minutes: 100
+    permissions:
+      contents: read
+    env:
+      BOT_MODE: ${{ needs.prepare.outputs.mode }}
+      PASSES: ${{ needs.prepare.outputs.passes }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - name: Check the settings
-        run: |
-          if [ -z "$LIQUIDITY_WALLET" ] || [ -z "$PASS_MARKET_LIST" ]; then
-            echo "::error::Set the repository variables LIQUIDITY_WALLET and PASS_MARKET_LIST first (CLOUD.md, step 2)."
-            exit 1
-          fi
-          npm run -s whoami
-      - name: Install Claude Code
-        run: npm install -g @anthropic-ai/claude-code
-      - id: start
-        run: echo "at=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" >> "$GITHUB_OUTPUT"
-      - name: Research pass
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install the bot
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Install the AIs' programs
+        run: npm run -s cloud -- tools
+      - name: The agents read about the markets and decide
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          PASS_COMMAND: ${{ vars.PASS_COMMAND || 'claude -p --allowedTools Bash,Read,Grep,Glob,WebFetch,WebSearch,Write' }}
-        run: |
-          # whichever of the two you set; an empty one would hide the other
-          [ -n "$ANTHROPIC_API_KEY" ] || unset ANTHROPIC_API_KEY
-          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || unset CLAUDE_CODE_OAUTH_TOKEN
-          if [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
-            echo "::error::Add the secret CLAUDE_CODE_OAUTH_TOKEN (from 'claude setup-token') or ANTHROPIC_API_KEY (CLOUD.md, step 3)."
-            exit 1
-          fi
-          npm run pass
-      - name: Hand the pass to the next job
-        if: always()
-        uses: actions/upload-artifact@v4
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+          CODEX_ACCESS_TOKEN: ${{ secrets.CODEX_ACCESS_TOKEN }}
+          CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
+        run: npm run -s cloud -- research
+      - name: Hand over what they decided
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pass
-          path: |
-            .passes/*/report.md
-            .passes/*/result.json
-            .queue/
-          include-hidden-files: true
+          name: decided
+          path: ${{ runner.temp }}/decided
           if-no-files-found: ignore
-          retention-days: 7
+          overwrite: true # when somebody presses "Re-run failed jobs"
+          retention-days: 3
 
   finish:
-    name: Finish (send within limits, or ask you)
-    needs: research
-    if: always() && needs.research.result != 'cancelled' && needs.research.result != 'skipped'
+    name: Trades and record
+    needs: [prepare, research]
+    if: ${{ !cancelled() && needs.prepare.outputs.go == 'yes' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 75
+    permissions:
+      contents: write # saves the record: the reports, the trades and what was spent
+      issues: write # when the bot asks before it trades: one issue with the trades that wait for you
+    env:
+      BOT_MODE: ${{ needs.prepare.outputs.mode }}
+      PASSES: ${{ needs.prepare.outputs.passes }}
+      COLLECT: ${{ needs.prepare.outputs.collect }}
+      STARTED: ${{ needs.prepare.outputs.started }}
+      TROUBLE: ${{ needs.prepare.outputs.trouble }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # the whole history, so saving the record can rebase onto anything pushed meanwhile
-      - uses: actions/setup-node@v4
+          ref: ${{ github.ref }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - name: Get the pass
-        uses: actions/download-artifact@v4
-        continue-on-error: true
+          node-version: 24
+          package-manager-cache: false
+      - name: Install the bot
+        id: install
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Get what they decided
+        if: needs.prepare.outputs.passes != ''
+        continue-on-error: true # what was won is collected all the same
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: pass
-          path: .
-
-      # budget mode: the only place the bot key exists, and no AI runs here
-      - name: Send the trades (budget mode)
-        if: env.BOT_MODE == 'budget' && needs.research.result == 'success'
+          name: decided
+          path: ${{ runner.temp }}/decided
+      - name: Take over what is in order
+        run: npm run -s cloud -- take
+      - name: Save the record before anything is sent
+        if: env.BOT_MODE == 'budget'
+        run: npm run -s cloud -- hold
+      - name: Send the trades, and collect what was won
+        if: env.BOT_MODE == 'budget'
         env:
-          PRIVATE_KEY: ${{ secrets.BOT_PRIVATE_KEY }}
-          LIQUIDITY_SIGNER: key
-          STARTED: ${{ needs.research.outputs.started }}
-        run: npm run queue -- execute --yes --chain "$CHAIN_ID" --queued-since "$STARTED" --max-age-min 150
-      - name: Collect resolved markets (budget mode)
-        if: env.BOT_MODE == 'budget' && needs.research.result != 'success'
-        env:
-          PRIVATE_KEY: ${{ secrets.BOT_PRIVATE_KEY }}
-          LIQUIDITY_SIGNER: key
-        run: npm run queue -- redeem --yes --chain "$CHAIN_ID"
-
-      # approve mode: nothing is sent; an issue tells you what waits
-      - name: Ask you (approve mode)
-        if: env.BOT_MODE != 'budget' && needs.research.result == 'success'
+          BOT_WALLETS: ${{ secrets.BOT_WALLETS }}
+          BOT_PRIVATE_KEY: ${{ secrets.BOT_PRIVATE_KEY }}
+        # one program and no shell around it: that one hears of it when you cancel the run, and stops after the trade it is at
+        run: exec node --import tsx src/cloud.ts send
+      - name: Save the record
+        if: ${{ always() && steps.install.outcome == 'success' }}
+        run: npm run -s cloud -- save
+      - name: Ask for your yes
+        if: env.BOT_MODE == 'approve'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          npm run -s queue -- note --chain "$CHAIN_ID" > "$RUNNER_TEMP/note.md"
-          gh label create seer-bot --color 7d33ff --description "Trades waiting for your approval" --force > /dev/null 2>&1 || true
-          for n in $(gh issue list --label seer-bot --state open --json number --jq '.[].number'); do
-            gh issue close "$n" --comment "Replaced by the bot's newer pass." > /dev/null || true
-          done
-          if [ -s "$RUNNER_TEMP/note.md" ]; then
-            gh issue create --label seer-bot --title "Seer bot: trades waiting for your approval ($(date -u '+%d %b %H:%M') UTC)" --body-file "$RUNNER_TEMP/note.md"
-          else
-            echo "The bot decided no trade this time."
-          fi
-
-      - name: Save the record to this repository
-        if: always()
-        run: |
-          shopt -s nullglob
-          files=(.passes/*/report.md .passes/*/result.json .queue/*.jsonl)
-          [ ${#files[@]} -gt 0 ] && git add -f "${files[@]}"
-          if git diff --cached --quiet; then echo "nothing new to save"; exit 0; fi
-          git config user.name "seer-bot"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -q -m "Seer bot: pass of $(date -u '+%Y-%m-%d %H:%M') UTC"
-          git pull -q --rebase --autostash || true
-          git push -q
+        run: npm run -s cloud -- ask
+      - name: What the agents did
+        if: ${{ always() && steps.install.outcome == 'success' }}
+        run: npm run -s cloud -- summary

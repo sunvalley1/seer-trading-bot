@@ -4,10 +4,9 @@
  * none of the warning Node prints when a shell is given arguments.
  */
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { ROOT } from "./paths.js";
 
-const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SCRIPTS: Record<string, string> = { trade: "trade-run.ts", unwind: "unwind.ts", redeem: "redeem.ts", queue: "queue.ts", pass: "pass.ts" };
+const SCRIPTS: Record<string, string> = { trade: "trade-run.ts", unwind: "unwind.ts", redeem: "redeem.ts", queue: "queue.ts", pass: "pass.ts", cycle: "cycle.ts" };
 
 /** ["run", "-s", "trade", "--", ...args] -> [node, [tsx's cli, src/trade-run.ts, ...args]] */
 export function direct(npmArgs: string[]): [string, string[]] {

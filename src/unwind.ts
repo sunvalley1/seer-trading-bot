@@ -1,409 +1,200 @@
 /**
- * `npm run unwind -- <market> [--chain 10] --expect-account 0x.. [--account 0x..] [--sell-only | --merge-only]
- *                     [--slippage 0.02] [--dry-run | --yes]`
+ * `npm run unwind -- <market> [--chain 10] --expect-account 0x.. [--account 0x..] [--sell-only | --merge-only] [--sets <n>]
+ *                     [--slippage 0.02] [--max-slippage 0.15] [--join | --no-join] [--dry-run | --yes]`
  *
- * Turns an open position back into collateral BEFORE the oracle resolves, the cheap way. (After resolution,
- * `npm run redeem` is the exit.)
+ * Gets out of a position before its market is settled, the way that brings most: tokens are sold into their pools, or the missing
+ * ones are bought back and complete sets go back into what they were made from, or some of both (ways-out.ts works it out). After a
+ * market is settled `npm run redeem` does this, and this command then does the same.
  *
- * Two routes, both quoted live against the pools, and the one that returns more collateral is taken:
+ * Nothing is sold or bought more than --max-slippage worse than at the pools' prices of the start. What does not go within that
+ * stays in the wallet, and the command says so. --sets <n> takes a smaller step: at most n tokens of each outcome. --sell-only puts
+ * no sets together, --merge-only sells nothing. When buying back needs more money than the wallet has, it goes in rounds, and the
+ * sets of one pay for the next.
  *
- *   merge : buy back the outcome(s) that were sold until the wallet holds complete sets, then merge the sets
- *           1:1 into collateral through the Seer Router. Possible only when the wallet holds every outcome that
- *           has no pool (normally Invalid), because that leg cannot be bought. This is usually far better than
- *           selling: a leg you sold is cheap to buy back precisely because your own sale left it cheap, and the
- *           merge pays a full 1.0 per set. On a real 300-set fade it recovered all but a few cents.
- *   sell  : sell every outcome that has a pool into that pool. The honest floor, and the only route out of a
- *           position bought directly (no Invalid tokens to complete a set with).
+ * A market that depends on another one was made from that one's tokens, and they are what comes back. Together with the other
+ * outcomes, which are still in the wallet since they were made, they are complete sets of the market above. These go back too, up
+ * to the money at the top, unless the wallet holds something else that depends on it (--join: in any case, --no-join: never).
  *
- * Tokens above the merged sets are sold as well; tokens of outcomes without a pool stay in the wallet. When
- * neither route returns anything, the command says so and sends nothing.
+ * No rule for new trades is asked here: whoever is in a market that is closed, disputed or was taken from the list gets out.
+ * Every step is counted by what its receipt says. --expect-account is required for --yes.
  *
- * A conditional market unwinds into its collateral, which is the parent market's outcome token, not sDAI. The
- * parent tokens minted alongside it are still in the wallet, so once every child position under that parent is
- * closed they form complete sets again: `npm run unwind -- <parent> --merge-only` turns those back into sDAI.
- *
- * Signing is the same as every other money command in this repository: nothing is sent without --yes, and
- * every transaction is confirmed by the human's wallet (or, in an experiment the human has chosen to run
- * unattended, by the key that human placed in this folder's .env). `--expect-account` is required for --yes.
+ * It ends with 0 when something went, and when there is nothing to do: nothing is held, or only what would bring less than its own fee.
+ * It ends with 1 when it did not work, with 2 when it was asked wrongly, and with 3 when nothing of what is held can go now: nobody
+ * buys it, or only for less than --max-slippage allows.
  */
-import { formatUnits, getAddress, isAddress, isAddressEqual, type Abi, type Address } from "viem";
-import { parseArgs } from "./args.js";
-import { getPublicClient, resolveSigner } from "./clients.js";
-import { CHAIN_NAMES, parseChainId } from "./config.js";
-import { erc20FullAbi, exactInCall, exactOutCall, getDex, quoteExactIn, quoteExactOut, seerRouterAbi } from "./dex.js";
-import { fetchSeerMarket, marketUrl, parseMarketRef } from "./seer-api.js";
-import { seerRouter, snapshot } from "./trade.js";
-import { simulateSequence, type PlannedCall } from "./simulate.js";
-import { sendAndWait } from "./tx.js";
-import { startRunLog } from "./runlog.js";
-import { botLabel } from "./settings.js";
+import "./env.js";
+import type { Address } from "viem";
+import { shareArg } from "./args.js";
+import { getPublicClient, type Signer } from "./clients.js";
+import type { ChainId } from "./config.js";
+import { conditionsOf, outcomeName } from "./describe.js";
+import { getDex, seerRouterAbi } from "./dex.js";
+import { madeFrom } from "./estimate.js";
+import { carryOut, cashIn, command, commandLine, dependents, feeOf, joinRule, MOST_CONFIRMATIONS, results, say, sayNotes, signerFor, stateLines, Stop, tried, upLines, upSteps, wayUp, Work, type Dependent, type JoinRule, type Step, type Tries } from "./exits.js";
+import { ifFutarchy } from "./futarchy.js";
+import { marketFromArgs } from "./market-ref.js";
+import { asRecorded } from "./market-state.js";
+import { quoted } from "./names.js";
+import { goOn } from "./next-command.js";
+import { DUST, type Held } from "./path.js";
+import { swapFor } from "./pools.js";
+import { readHoldings, readMarketSnapshot, tokensOf, type MarketSnapshot } from "./snapshot.js";
+import { rightMarket } from "./send-trade.js";
+import { seerRouter } from "./trade.js";
+import { setsOf, USUAL, wayOut, type Leg, type WayOut } from "./ways-out.js";
+import { count } from "./words.js";
 
-startRunLog("unwind");
+const USAGE = "usage: npm run unwind -- <market> [--chain 10] --expect-account 0x.. [--account 0x..] [--sell-only | --merge-only] [--sets <n>] [--slippage 0.02] [--max-slippage 0.15] [--join | --no-join] [--dry-run | --yes]";
+const key = (a: Address) => a.toLowerCase();
+/** What a pool takes or gives for an outcome. */
+const paidIn = (s: MarketSnapshot, { quote }: Leg) => (quote.order.pool.quote.address === s.root.address ? s.root.symbol : madeFrom(s));
 
-const args = parseArgs(process.argv.slice(2));
-const ref = args._[0];
-const dryRun = !!args["dry-run"];
-const yes = !!args.yes;
-const sellOnly = !!args["sell-only"];
-const mergeOnly = !!args["merge-only"];
-const slippageTol = Number(args.slippage ?? 0.02);
-
-if (!ref) {
-  console.error("usage: npm run unwind -- <market> [--chain 10] --expect-account 0x.. [--account 0x..] [--sell-only | --merge-only] [--slippage 0.02] [--dry-run | --yes]");
-  process.exit(2);
-}
-if (!dryRun && !yes) {
-  console.error("Refusing to send without --yes. Run with --dry-run first and have a human approve the result.");
-  process.exit(2);
-}
-if (sellOnly && mergeOnly) {
-  console.error("--sell-only and --merge-only exclude each other.");
-  process.exit(2);
-}
-if (!(slippageTol > 0 && slippageTol < 0.5)) {
-  console.error("--slippage must be between 0 and 0.5.");
-  process.exit(2);
-}
-
-const parsed = parseMarketRef(ref);
-const chainId = parseChainId((args.chain as string | undefined) ?? parsed.chainId);
-let api = await fetchSeerMarket(chainId, parsed.idOrSlug).catch(() => undefined);
-if (!api && !isAddress(parsed.idOrSlug, { strict: false })) {
-  console.error("No market found for \"" + parsed.idOrSlug + "\" on chain " + chainId + ", and it is not an address.");
-  process.exit(1);
-}
-const marketAddress = (api?.id ?? getAddress(parsed.idOrSlug)) as Address;
-const client = getPublicClient(chainId, args.rpc as string | undefined);
-const snap = await snapshot(client, chainId, marketAddress);
-const dex = getDex(chainId);
-if (snap.payoutReported) {
-  console.error("This market is already resolved: use `npm run redeem -- " + marketAddress + " --chain " + chainId + "` instead.");
-  process.exit(1);
+/** The transactions of a way out, and what the wallet then has at least. */
+function stepsOf(chainId: ChainId, s: MarketSnapshot, way: WayOut, account: Address, slippage: number, held: Held): { steps: Step[]; after: Held } {
+  const { tokens } = s.path.levels[s.path.levels.length - 1], steps: Step[] = [], now = new Map<string, bigint>(), after: Held = (t) => now.get(key(t)) ?? held(t);
+  const add = (t: Address, x: bigint) => void now.set(key(t), after(t) + x), name = (slot: number) => (slot === tokens.length - 1 ? "Invalid" : s.outcomes[slot]);
+  const swap = (what: string, leg: Leg, size: bigint) => {
+    const { slot, quote } = leg, { approve, atLeast, ...call } = swapFor(chainId, quote, account, slippage), { pool, side } = quote.order;
+    add(approve.token, -approve.amount);
+    add(side === "sell" ? pool.quote.address : pool.token.address, atLeast);
+    steps.push({ ...call, label: what + " " + (Number(size) / 1e18).toFixed(2) + " " + name(slot).slice(0, 30), takes: [{ ...approve, what: (side === "buy" ? paidIn(s, leg) : name(slot)) + " -> " + (pool.venue === "univ4" ? "Uniswap v4" : getDex(chainId).name) + " router" }] });
+  };
+  for (const l of way.sells) swap("sell", l, l.quote.amountIn);
+  for (const l of way.buys) swap("buy back", l, l.quote.amountOut);
+  if (way.sets) {
+    const router = seerRouter(chainId);
+    tokens.forEach((t) => add(t, -way.sets));
+    add(s.own.address, way.sets);
+    // the router's first argument is the root's money, also when it pays in a token of the market above
+    steps.push({ label: "merge " + say(way.sets) + " complete sets into " + madeFrom(s), address: router, abi: seerRouterAbi, functionName: "mergePositions", args: [s.root.address, s.market, way.sets], takes: tokens.map((token, slot) => ({ token, amount: way.sets, spender: router, what: name(slot) + " -> Seer Router" })) });
+  }
+  return { steps, after };
 }
 
-console.log("MARKET   " + snap.name);
-console.log("         " + (api ? marketUrl(api) : "https://app.seer.pm/markets/" + chainId + "/" + marketAddress));
-if (snap.parent) console.log("PARENT   conditional on \"" + snap.parent.outcome + "\": this unwinds into " + snap.collateralSymbol + ", that outcome's token of " + snap.parent.market);
-console.log("");
-
-const signer = await resolveSigner(chainId, { signer: args.signer as string | undefined, rpc: args.rpc as string | undefined, account: args.account as string | undefined, expectAccount: args["expect-account"] as string | undefined, dryRun, noBatch: !!args["no-batch"] });
-try {
-  const account = signer.address;
-  console.log("SIGNER   " + signer.mode + "  " + account);
-
-  // Same guards as trade-run: the folder's wallet (LIQUIDITY_WALLET), the expected account, and the chain.
-  const expected = args["expect-account"] as string | undefined;
-  const own = process.env.LIQUIDITY_WALLET;
-  if (own && isAddress(own, { strict: false }) && expected && isAddress(expected, { strict: false }) && !isAddressEqual(own as Address, expected as Address)) {
-    console.error("");
-    console.error("WRONG FOLDER OR WALLET. Refusing.");
-    console.error("  this folder's settings (LIQUIDITY_WALLET): " + getAddress(own));
-    console.error("  --expect-account                        : " + getAddress(expected));
-    process.exit(1);
+/** What a way out does, a line for each step, what these bring together, and then the way `up`. `fee`: 0 when nobody says what gas costs. */
+function planLines(s: MarketSnapshot, way: WayOut, up: readonly string[], fee: number): string[] {
+  const { path, root } = s, me = path.levels[path.levels.length - 1];
+  const line = (what: string, l: Leg, size: bigint, price: bigint) => what + " " + say(size) + " " + outcomeName(me, l.slot, 50) + " for about " + say(price) + " " + paidIn(s, l) + " (" + (Number(price) / Number(size)).toFixed(4) + " each)";
+  const lines = [
+    ...way.sells.map((l) => line("sell", l, l.quote.amountIn, l.quote.amountOut)),
+    ...way.buys.map((l) => line("buy back", l, l.quote.amountOut, l.quote.amountIn)),
+    ...(way.sets ? ["put " + say(way.sets) + " complete sets together: " + say(way.sets) + " " + madeFrom(s)] : []),
+  ];
+  // what waits above may be from an earlier round, so its lines stand behind the sum
+  const besides = way.unpriced && way.unpriced >= 0.0001 ? " Not counted in that: " + way.unpriced.toFixed(4) + " " + madeFrom(s) + ", on which nobody puts a price now." : "";
+  // how many somebody takes at that price is only asked when they are there to be sold
+  const atPrice = way.value !== undefined && way.above && way.above >= 0.00005 ? ", " + (way.above > 0.99 * way.value ? "all of it" : way.above.toFixed(4) + " of it") + " in tokens of the market above at their price now" : "";
+  if (way.value === undefined && lines.length) lines.push("What that is worth is not known, because nobody puts a price on " + madeFrom(s) + " now.");
+  if (way.value !== undefined && lines.length) {
+    const other = way.other && (way.sets ? "Selling all of it would bring about " + way.other.value.toFixed(4) + "." : "With " + (way.other.sets ? say(way.other.sets) + " " : "") + "complete sets put together it would be about " + way.other.value.toFixed(4) + ".");
+    lines.push((way.more ? "With what follows it, that is worth about " : "That is worth about ") + way.value.toFixed(4) + " " + root.symbol + (fee ? " after fees" : "") + atPrice + "." + (fee ? "" : " What the fees come to is not known now.") + besides + (other ? " " + other : ""));
   }
-  console.log("BOT      " + botLabel() + "   wallet " + (own ?? "(LIQUIDITY_WALLET unset)"));
-  if (yes && !expected) {
-    console.error("--expect-account is required with --yes: say which wallet this unwind is for.");
-    process.exit(2);
-  }
-  if (expected) {
-    if (!isAddress(expected, { strict: false })) {
-      console.error("--expect-account is not a valid address: " + expected);
-      process.exit(2);
-    }
-    if (!isAddressEqual(expected as Address, account)) {
-      console.error("");
-      console.error("WRONG WALLET. Refusing.");
-      console.error("  expected (--expect-account): " + getAddress(expected));
-      console.error("  actually connected         : " + getAddress(account));
-      process.exit(1);
-    }
-    console.log("         wallet matches --expect-account");
-  }
-  if (!dryRun) {
-    const walletChain = await signer.walletClient().getChainId().catch(() => undefined);
-    if (walletChain !== undefined && walletChain !== Number(chainId)) {
-      console.error("WRONG NETWORK: this market is on chain " + chainId + " (" + CHAIN_NAMES[chainId] + "), the wallet is on chain " + walletChain + ".");
-      process.exit(1);
-    }
-  }
-
-  // ---------------------------------------------------------------- holdings
-  const holding: bigint[] = [];
-  console.log("");
-  console.log("HOLDINGS");
-  for (const p of snap.pools) {
-    const bal = await client.readContract({ address: p.token, abi: erc20FullAbi, functionName: "balanceOf", args: [account] });
-    holding.push(bal);
-    if (bal > 0n) console.log("  [" + p.index + "] " + snap.outcomes[p.index].slice(0, 56).padEnd(58) + Number(formatUnits(bal, 18)).toFixed(4).padStart(12) + (p.exists ? "   pool spot " + (p.price ?? 0).toFixed(4) : "   no pool"));
-  }
-  if (holding.every((h) => h === 0n)) {
-    console.log("  none - nothing to unwind on this market.");
-    process.exit(0);
-  }
-  const before = await client.readContract({ address: snap.collateral, abi: erc20FullAbi, functionName: "balanceOf", args: [account] });
-
-  const fmt = (x: bigint) => Number(formatUnits(x, snap.collateralDecimals)).toFixed(4);
-  const dec = snap.collateralDecimals;
-
-  // ---------------------------------------------------------------- how many complete sets are in reach
-  // N = how many complete sets can be assembled. Outcomes without a pool cap it at what is already held (they
-  // cannot be bought); with no such outcome, aim at the largest holding and buy the rest up to it.
-  const noPool = snap.pools.filter((p) => !p.exists);
-  let n: bigint = noPool.length ? noPool.reduce((m, p) => (holding[p.index] < m ? holding[p.index] : m), holding[noPool[0].index]) : holding.reduce((m, h) => (h > m ? h : m), 0n);
-  // --sets caps the tranche: a big fade needs the buy-back money up front (the merge only pays afterwards), so
-  // a wallet with little cash unwinds in rounds, each round funding the next. Both routes are then sized to the
-  // tranche, so they stay comparable, and whatever is not unwound this round is kept for the next one.
-  let tranche = false;
-  if (args.sets !== undefined) {
-    const cap = BigInt(Math.floor(Number(args.sets) * 1e6)) * 10n ** 12n;
-    if (!(cap > 0n)) {
-      console.error("--sets must be a positive number of complete sets.");
-      process.exit(2);
-    }
-    if (cap < n) {
-      n = cap;
-      tranche = true;
-    }
-  }
-
-  // ---------------------------------------------------------------- route A: sell what has a pool
-  interface SellLeg { index: number; amount: bigint; quote: bigint }
-  const sells: SellLeg[] = [];
-  let sellProceeds = 0n;
-  let sellRouteOk = true;
-  for (const p of snap.pools) {
-    if (!p.exists || holding[p.index] === 0n) continue;
-    const amount = tranche && holding[p.index] > n ? n : holding[p.index];
-    const q = await quoteExactIn(client, chainId, p.token, snap.collateral, amount, p.fee);
-    if (q === 0n) sellRouteOk = false;
-    sells.push({ index: p.index, amount, quote: q });
-    sellProceeds += q;
-  }
-
-  // ---------------------------------------------------------------- route B: complete the sets and merge
-  interface BuyLeg { index: number; amount: bigint; quote: bigint }
-  const buys: BuyLeg[] = [];
-  const leftovers: SellLeg[] = [];
-  let buyCost = 0n;
-  let leftoverProceeds = 0n;
-  let mergeOk = n > 0n;
-  if (mergeOk) {
-    for (const p of snap.pools) {
-      if (!p.exists) continue; // held >= n by construction
-      if (holding[p.index] < n) {
-        const need = n - holding[p.index];
-        const q = await quoteExactOut(client, chainId, snap.collateral, p.token, need, p.fee);
-        if (q === 0n) {
-          mergeOk = false;
-          break;
-        }
-        buys.push({ index: p.index, amount: need, quote: q });
-        buyCost += q;
-      } else if (holding[p.index] > n && !tranche) {
-        const extra = holding[p.index] - n;
-        const q = await quoteExactIn(client, chainId, p.token, snap.collateral, extra, p.fee);
-        leftovers.push({ index: p.index, amount: extra, quote: q });
-        leftoverProceeds += q;
-      }
-    }
-  }
-  // outcome tokens and collateral are both 18-decimal on Seer's wrapped positions: n sets merge into n collateral
-  const mergeNet = mergeOk ? n - buyCost + leftoverProceeds : 0n;
-
-  console.log("");
-  console.log("ROUTES   (live quotes, " + snap.collateralSymbol + ")");
-  console.log("  sell into pools : " + (sells.length ? (sellRouteOk ? "+" + fmt(sellProceeds) : "a pool returns no quote for the full amount") : "nothing sellable (only outcomes without a pool are held)"));
-  if (mergeOk) {
-    console.log("  buy back + merge: +" + fmt(mergeNet) + "   = merge " + fmt(n) + " sets" + (buyCost > 0n ? " - buy back " + fmt(buyCost) : "") + (leftoverProceeds > 0n ? " + sell leftovers " + fmt(leftoverProceeds) : ""));
-    for (const b of buys) console.log("      buy  " + Number(formatUnits(b.amount, 18)).toFixed(4).padStart(10) + " " + snap.outcomes[b.index].slice(0, 44).padEnd(46) + "for " + fmt(b.quote) + "  (" + (Number(formatUnits(b.quote, dec)) / Number(formatUnits(b.amount, 18))).toFixed(4) + " each)");
-    for (const l of leftovers) console.log("      sell " + Number(formatUnits(l.amount, 18)).toFixed(4).padStart(10) + " " + snap.outcomes[l.index].slice(0, 44).padEnd(46) + "for " + fmt(l.quote));
-  } else {
-    console.log("  buy back + merge: not possible" + (n === 0n ? " (an outcome without a pool is not held, so no complete set can be assembled)" : " (a pool cannot deliver the tokens needed)"));
-  }
-
-  type Route = "merge" | "sell";
-  let route: Route | undefined;
-  if (mergeOnly) route = mergeOk ? "merge" : undefined;
-  else if (sellOnly) route = sells.length && sellRouteOk ? "sell" : undefined;
-  else if (mergeOk && (!sells.length || !sellRouteOk || mergeNet >= sellProceeds)) route = "merge";
-  else if (sells.length && sellRouteOk) route = "sell";
-  if (!route) {
-    console.log("");
-    console.log("NO EXIT sends anything worth having. " + (noPool.some((p) => holding[p.index] > 0n) ? "The remaining tokens are outcomes without a pool: they can only be redeemed if that outcome wins, or merged after buying every other leg." : ""));
-    process.exit(0);
-  }
-  const expectedNet = route === "merge" ? mergeNet : sellProceeds;
-  console.log("");
-  console.log("PLAN     " + (route === "merge" ? "buy back + merge" : "sell into pools") + "  ->  about +" + fmt(expectedNet) + " " + snap.collateralSymbol + "  (worse route: " + (route === "merge" ? (sells.length && sellRouteOk ? "+" + fmt(sellProceeds) : "n/a") : mergeOk ? "+" + fmt(mergeNet) : "n/a") + ")");
-  for (const p of snap.pools) {
-    const left = route === "merge" ? (p.exists && !tranche ? 0n : holding[p.index] - (holding[p.index] > n ? n : holding[p.index])) : p.exists ? 0n : holding[p.index];
-    if (left > 0n) console.log("         stays in the wallet: " + Number(formatUnits(left, 18)).toFixed(4) + " " + snap.outcomes[p.index].slice(0, 50) + (p.exists ? " (kept for the next round)" : " (no pool)"));
-  }
-  if (tranche) console.log("         this is a tranche of " + fmt(n) + " sets; run the same command again to unwind the next round.");
-
-  // ---------------------------------------------------------------- legs
-  interface Leg {
-    label: string;
-    address: Address;
-    abi: Abi;
-    functionName: string;
-    args: readonly unknown[];
-    approve?: { token: Address; spender: Address; amount: bigint; label: string };
-  }
-  const legs: Leg[] = [];
-  const router = seerRouter(chainId);
-  const up = (x: bigint) => (x * BigInt(Math.round((1 + slippageTol) * 10_000))) / 10_000n;
-  const down = (x: bigint) => (x * BigInt(Math.round((1 - slippageTol) * 10_000))) / 10_000n;
-
-  if (route === "merge") {
-    for (const b of buys) {
-      const p = snap.pools[b.index];
-      const swap = exactOutCall(chainId, { tokenIn: snap.collateral, tokenOut: p.token, fee: p.fee, amountOut: b.amount, maxIn: up(b.quote) });
-      legs.push({
-        label: "buy back " + Number(formatUnits(b.amount, 18)).toFixed(2) + " " + snap.outcomes[b.index].slice(0, 30),
-        address: dex.router,
-        abi: swap.abi,
-        functionName: swap.functionName,
-        args: swap.args,
-        approve: { token: snap.collateral, spender: dex.router, amount: up(b.quote), label: snap.collateralSymbol + " -> " + dex.name + " router" },
-      });
-    }
-    // the Seer Router pulls every outcome token of the set, so each needs an allowance for n
-    for (const p of snap.pools) {
-      legs.push({
-        label: "allow " + p.symbol + " for the merge",
-        address: p.token,
-        abi: erc20FullAbi,
-        functionName: "allowance",
-        args: [], // marker only: handled through `approve` below, no call of its own
-        approve: { token: p.token, spender: router, amount: n, label: p.symbol + " -> Seer Router" },
-      });
-    }
-    // the Router takes the ROOT collateral as its argument even when the merge pays out a parent outcome token
-    legs.push({ label: "merge " + fmt(n) + " complete sets into " + snap.collateralSymbol, address: router, abi: seerRouterAbi, functionName: "mergePositions", args: [snap.rootCollateral, snap.market, n] });
-    for (const l of leftovers) {
-      const p = snap.pools[l.index];
-      const swap = exactInCall(chainId, { tokenIn: p.token, tokenOut: snap.collateral, fee: p.fee, amountIn: l.amount, minOut: down(l.quote) });
-      legs.push({
-        label: "sell leftover " + Number(formatUnits(l.amount, 18)).toFixed(2) + " " + snap.outcomes[l.index].slice(0, 30),
-        address: dex.router,
-        abi: swap.abi,
-        functionName: swap.functionName,
-        args: swap.args,
-        approve: { token: p.token, spender: dex.router, amount: l.amount, label: p.symbol + " -> " + dex.name + " router" },
-      });
-    }
-  } else {
-    for (const s of sells) {
-      const p = snap.pools[s.index];
-      const swap = exactInCall(chainId, { tokenIn: p.token, tokenOut: snap.collateral, fee: p.fee, amountIn: s.amount, minOut: down(s.quote) });
-      legs.push({
-        label: "sell " + Number(formatUnits(s.amount, 18)).toFixed(2) + " " + snap.outcomes[s.index].slice(0, 30),
-        address: dex.router,
-        abi: swap.abi,
-        functionName: swap.functionName,
-        args: swap.args,
-        approve: { token: p.token, spender: dex.router, amount: s.amount, label: p.symbol + " -> " + dex.name + " router" },
-      });
-    }
-  }
-
-  // The buy-back is paid before the merge pays out, so the wallet needs that cash up front.
-  if (route === "merge" && buys.length) {
-    const needed = buys.reduce((s, b) => s + up(b.quote), 0n);
-    if (before < needed) {
-      console.log("");
-      console.log("NOT ENOUGH CASH for the buy-back: the wallet holds " + fmt(before) + " " + snap.collateralSymbol + " and the buy-back needs up to " + fmt(needed) + " before the merge returns " + fmt(n) + ".");
-      console.log("Either send " + fmt(needed - before) + " " + snap.collateralSymbol + " to " + account + " first, or unwind in rounds with --sets <n> sized to the cash on hand.");
-      if (!dryRun) process.exit(1);
-    }
-  }
-
-  const isMarker = (leg: Leg) => leg.functionName === "allowance";
-  const withRecipient = (leg: Leg) => leg.args.map((a) => (typeof a === "object" && a !== null && "recipient" in (a as object) ? { ...(a as Record<string, unknown>), recipient: account } : a));
-
-  console.log("");
-  console.log("LEGS     " + legs.filter((l) => !isMarker(l)).length + " transaction(s) plus approvals, reverting past --slippage " + slippageTol);
-
-  // The whole sequence in order, approvals included (see simulate.ts): a buy-back that fills and a merge that
-  // then reverts would leave the wallet with more tokens and less cash than it started with.
-  const sequence: PlannedCall[] = [];
-  for (const leg of legs) {
-    if (leg.approve) {
-      const allowance = await client.readContract({ address: leg.approve.token, abi: erc20FullAbi, functionName: "allowance", args: [account, leg.approve.spender] });
-      if (allowance < leg.approve.amount) sequence.push({ label: "approve " + leg.approve.label, address: leg.approve.token, abi: erc20FullAbi, functionName: "approve", args: [leg.approve.spender, leg.approve.amount] });
-    }
-    if (!isMarker(leg)) sequence.push({ label: leg.label, address: leg.address, abi: leg.abi, functionName: leg.functionName, args: withRecipient(leg) });
-  }
-  const sim = await simulateSequence(client, account, sequence);
-  if (sim.supported) {
-    console.log("");
-    console.log("SIMULATE the whole sequence in order, " + sequence.length + " call(s) with the approvals:");
-    for (const r of sim.results) console.log("  " + (r.ok ? "ok       " : "REVERTS  ") + r.label + (r.error ? "   <- " + r.error : ""));
-    if (sim.firstFailure >= 0) {
-      console.error("");
-      console.error("REFUSING: the sequence reverts at \"" + sim.results[sim.firstFailure].label + "\". Nothing was sent. Re-run for fresh quotes, or unwind in smaller --sets rounds.");
-      process.exit(1);
-    }
-    console.log("  every call succeeds");
-    if (dryRun) {
-      console.log("");
-      console.log("Dry run complete. Expected to return about +" + fmt(expectedNet) + " " + snap.collateralSymbol + ". Re-run with --yes to send, after a human has approved this plan.");
-      process.exit(0);
-    }
-  }
-  if (dryRun) {
-    console.log("");
-    console.log("DRY RUN - simulating what can be simulated, sending nothing.");
-    for (const leg of legs) {
-      if (leg.approve) {
-        const allowance = await client.readContract({ address: leg.approve.token, abi: erc20FullAbi, functionName: "allowance", args: [account, leg.approve.spender] });
-        console.log("  approve  " + leg.approve.label.padEnd(40) + (allowance >= leg.approve.amount ? "already sufficient" : "needed (" + Number(formatUnits(leg.approve.amount, 18)).toFixed(4) + ")"));
-      }
-      if (isMarker(leg)) continue;
-      try {
-        await client.simulateContract({ address: leg.address, abi: leg.abi, functionName: leg.functionName, args: withRecipient(leg), account });
-        console.log("  simulate " + leg.label.padEnd(40) + "ok");
-      } catch (e) {
-        console.log("  simulate " + leg.label.padEnd(40) + "not simulatable standalone: " + ((e as Error).message.split("\n")[0]).slice(0, 90));
-      }
-    }
-    console.log("");
-    console.log("Dry run complete. Expected to return about +" + fmt(expectedNet) + " " + snap.collateralSymbol + ". Re-run with --yes to send, after a human has approved this plan.");
-    process.exit(0);
-  }
-
-  const walletClient = signer.walletClient();
-  for (const leg of legs) {
-    if (leg.approve) {
-      const allowance = await client.readContract({ address: leg.approve.token, abi: erc20FullAbi, functionName: "allowance", args: [account, leg.approve.spender] });
-      if (allowance < leg.approve.amount) {
-        await sendAndWait(walletClient, client, chainId, { address: leg.approve.token, abi: erc20FullAbi, functionName: "approve", args: [leg.approve.spender, leg.approve.amount] }, "approve " + leg.approve.label, (l) => console.log(l));
-      }
-    }
-    if (isMarker(leg)) continue;
-    await sendAndWait(walletClient, client, chainId, { address: leg.address, abi: leg.abi, functionName: leg.functionName, args: withRecipient(leg) }, leg.label, (l) => console.log(l));
-  }
-
-  const after = await client.readContract({ address: snap.collateral, abi: erc20FullAbi, functionName: "balanceOf", args: [account] });
-  console.log("");
-  console.log("RESULT   " + snap.collateralSymbol + " " + fmt(before) + " -> " + fmt(after) + "   (+" + fmt(after - before) + ", quoted +" + fmt(expectedNet) + ")");
-  console.log("POSITION after the unwind:");
-  let any = false;
-  for (const p of snap.pools) {
-    const bal = await client.readContract({ address: p.token, abi: erc20FullAbi, functionName: "balanceOf", args: [account] });
-    if (bal > 0n) {
-      any = true;
-      console.log("  " + snap.outcomes[p.index].padEnd(56) + Number(formatUnits(bal, 18)).toFixed(4) + (p.exists ? "" : "   (no pool: redeemable only if this outcome wins)"));
-    }
-  }
-  if (!any) console.log("  none");
-  if (snap.parent) {
-    console.log("");
-    console.log("The proceeds are " + snap.collateralSymbol + " (parent outcome tokens). Once no other position under that parent needs them,");
-    console.log("turn complete parent sets back into " + snap.rootCollateralSymbol + ":  npm run unwind -- " + snap.parent.market + " --chain " + chainId + " --merge-only --dry-run");
-  }
-} finally {
-  signer.close();
+  // where nothing is to be done here itself, cashIn() tells the way up
+  if (lines.length) lines.push(...up);
+  if (way.note) lines.push(way.note);
+  if (way.again) lines.push("That is this round. The next one goes on with what it brings.");
+  return lines;
 }
+
+/** What stays, and why. A big market says the same of many outcomes, and that is one line then. */
+function stayLines(s: MarketSnapshot, stays: WayOut["stays"]): string[] {
+  const line = (x: WayOut["stays"][number]) => say(x.amount) + " " + outcomeName(s.path.levels[s.path.levels.length - 1], x.slot, 50) + ": " + x.why;
+  return [...new Set(stays.map((x) => x.why))].flatMap((why) => {
+    const same = stays.filter((x) => x.why === why);
+    return same.length > 5 ? [...same.slice(0, 3).map(line), count(same.length - 3, "more outcome") + ", the same of each: " + why] : same.map(line);
+  });
+}
+/** Nothing of what is held could go. The reason for each outcome was said before; this is what follows from it. */
+function noWay(signer: Signer, s: MarketSnapshot, only: "sell" | "merge" | undefined): string {
+  if (s.path.dead !== undefined && only !== "merge") return "NO WAY OUT. What this market depends on did not happen, so what is held pays nothing any more.";
+  if (only) return "NO WAY OUT with --" + only + "-only. Without it " + (only === "merge" ? "what somebody buys is sold, too." : "complete sets are put together, too.");
+  return "NO WAY OUT now. What is held pays when the market is settled, if its outcome does. Then: npm run redeem -- " + s.market + goOn(s.chainId, signer);
+}
+/** So many of the outcomes that are held are named, those with the most. */
+const NAMED = 12;
+/** So many rounds one command makes. A plan has at most four that pay for each other, and a second pool takes one more. */
+const ROUNDS = 6;
+
+await command("unwind", async () => {
+  const { args, ref, dryRun } = commandLine(USAGE, { flags: ["sell-only", "merge-only"], values: ["sets", "slippage", "max-slippage"] }), only = args["sell-only"] ? "sell" : args["merge-only"] ? "merge" : undefined;
+  const slippage = shareArg(args, "slippage", USUAL.slippage, 0.5), maxSlippage = shareArg(args, "max-slippage", USUAL.maxSlippage);
+  if (args["sell-only"] && args["merge-only"]) throw new Stop("--sell-only and --merge-only exclude each other.", 2);
+  const sets = Number(args.sets), cap = args.sets === undefined ? undefined : setsOf(sets);
+  if (cap === 0n) throw new Stop("--sets needs a number of tokens above 0 after it: at most so many of each outcome go this time.", 2);
+
+  const found = await marketFromArgs(ref, args), { chainId } = found;
+  await ifFutarchy(found, args, async (c, id, proposal) => (await import("./futarchy-exec.js")).futarchyUnwind(c, id, proposal, args));
+  const client = getPublicClient(chainId, args.rpc as string | undefined), read = () => readMarketSnapshot(client, chainId, found.address, { leaving: true });
+  let s = await read();
+  const right = dryRun ? undefined : rightMarket(s, args.rpc as string | undefined);
+  right?.catch(() => {}); // it is heard below, when something is to be sent
+  const lowest = s.path.levels.length - 1, money = s.root, readPath = async () => (await read()).path;
+  console.log("MARKET   " + s.name);
+  console.log("         " + found.link);
+  conditionsOf(s.path).forEach((c, i) => console.log((i ? "         and only if " : "ONLY IF  ") + c));
+  stateLines(s.state, s.path).forEach((l, i) => console.log((i ? "" : "STATE").padEnd(9) + l));
+
+  const signer = await signerFor(chainId, args, true);
+  try {
+    const account = signer.address, tokens = tokensOf(s.path), work = new Work(client, chainId, signer, await readHoldings(client, chainId, account, s.path.levels.flatMap((l) => l.tokens), [s.path.collateral]));
+    const end = (path: MarketSnapshot["path"], verb = "brought back") => {
+      if (work.sent) results(work, path, money, verb, verb === "brought back");
+      else console.log(tried(args, signer));
+    };
+    if (s.path.levels[lowest].payouts) {
+      console.log("\nThis market is settled: its tokens are cashed in, not sold.");
+      await cashIn({ work, path: s.path, read: readPath, args, money });
+      return work.idle(dryRun) ? console.log("\nThe wallet holds nothing here that pays now.") : end(s.path, "redeemed");
+    }
+
+    // ---------------------------------------------------------------- what is held
+    const me = s.path.levels[lowest], price = (slot: number) => s.boards.flatMap((b) => (b.prices[slot] === undefined ? [] : [b.prices[slot]!.toFixed(4) + " " + (lowest && b.quote.address === s.own.address ? "tokens of the market above" : b.quote.symbol)])).join(", or ");
+    const mine = me.tokens.map((t, slot) => ({ slot, amount: work.held(t) })).filter((x) => x.amount > DUST), most = [...mine].sort((a, b) => (a.amount === b.amount ? a.slot - b.slot : a.amount > b.amount ? -1 : 1)), few = mine.length > NAMED ? most.slice(0, NAMED - 1) : mine;
+    console.log("\nHELD" + (mine.length ? "" : "     nothing of this market itself"));
+    for (const { slot, amount } of few) console.log("  " + say(amount).padStart(12) + " " + outcomeName(me, slot, 50).padEnd(54) + (s.boards.some((b) => b.pools[slot].length) ? "price " + (price(slot) || "unknown") : "no pool"));
+    if (few.length < mine.length) console.log("  " + "".padStart(12) + " and " + count(mine.length - few.length, "more outcome") + ", at most " + say(most[few.length].amount) + " of each");
+    let others: Dependent[] | undefined;
+    try {
+      others = await dependents(client, chainId, s.path, account);
+    } catch {
+      // only a hint, and the way up asks again
+    }
+    const below = others?.filter((x) => x.levels.has(lowest)) ?? [];
+    if (below.length > 3) console.log("NOTE     The wallet also holds " + below.length + " markets that depend on this one, " + quoted(below[0].name, 70) + " among them. What comes back from them completes sets here, so leave those first. All of them: npm run portfolio -- --chain " + chainId + " --account " + account);
+    else for (const d of below) console.log("NOTE     The wallet also holds " + quoted(d.name, 70) + ", which depends on this market. What comes back from it completes sets here, so leave that one first: npm run unwind -- " + d.market + goOn(chainId, signer));
+
+    // ---------------------------------------------------------------- round after round
+    const prices = new Map<string, number>(), fee = await feeOf(client, chainId, s.root.address), tries: Tries = { failed: 0 };
+    let rule: JoinRule | undefined, way: WayOut;
+    for (let round = 1; ; ) {
+      way = await wayOut(client, chainId, s, work.held, { maxSlippage, slippage, only, cap, fee, prices, ...(work.asksForEach ? { mostCalls: MOST_CONFIRMATIONS } : {}) });
+      const { steps, after } = stepsOf(chainId, s, way, account, slippage, work.held), { path, record } = asRecorded(s.path);
+      rule = await joinRule(work, path, after, args, others);
+      const ups = wayUp(path, after, lowest - 1, rule.join), up = upSteps(chainId, path, ups, record, money.symbol);
+      const lines = planLines(s, way, upLines(path, ups, record, money.symbol), fee), stays = stayLines(s, way.stays);
+      if (lines.length || (round > 1 && stays.length)) console.log("");
+      lines.forEach((l, i) => console.log((i ? "" : round > 1 ? "ROUND " + round : "PLAN").padEnd(9) + l));
+      sayNotes(rule, lines.length > 0);
+      stays.forEach((l, i) => console.log((i ? "" : "STAYS").padEnd(9) + l));
+      if (way.tooDear && !ups.length && !work.sent) throw new Stop("REFUSED  Nothing can be sold within " + Number((maxSlippage * 100).toFixed(1)) + "% of its pool's price, only for less. " + (work.offered ? "" : "Nothing was sent. ") + "Whoever accepts less says how much: --max-slippage 0.3 is 30%.", 3);
+      if (!steps.length) break;
+      await right;
+      const done = await carryOut(work, steps, { then: up, tries, tokens, dryRun });
+      if (dryRun && done) return end(s.path);
+      if (done && (!way.again || ++round > ROUNDS)) break;
+      s = await read();
+    }
+
+    // ---------------------------------------------------------------- the way up, with what really arrived
+    await cashIn({ work, path: s.path, read: readPath, args, money, rule });
+    if (work.idle(dryRun)) {
+      const held = me.tokens.some((t) => work.held(t) > DUST);
+      if (held && !way.stays.every((x) => x.little)) throw new Stop(noWay(signer, s, only), 3);
+      return console.log("\nNothing to do: " + (held ? "what the wallet holds of this market would bring less than the fee for it." : "the wallet holds nothing of this market" + (lowest ? ", and nothing above it that goes back into money now." : ".")));
+    }
+    end(s.path);
+    if (way.again && work.sent) console.log("\nMore can come back now, but one command makes at most " + ROUNDS + " rounds. Run the same command again: it goes on with what the wallet holds then.");
+  } finally {
+    signer.close();
+  }
+});

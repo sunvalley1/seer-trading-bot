@@ -1,20 +1,10 @@
-/**
- * ABIs generated from ../abi/*.json, which were downloaded from Blockscout for the Gnosis deployments
- * (verified source, contract names checked) on 2026-09-06. Same code is deployed on the other chains.
- * Regenerate with `python scripts/gen-abis.py` after refreshing ../abi/*.json.
- */
-import type { Abi } from "viem";
+/** What this bot reads of Seer's own contracts, as their verified source has it. They are the same on all four chains. */
+import { parseAbi } from "viem";
 
-export { gnosisRouterAbi, marketAbi, marketFactoryAbi, marketViewAbi, realityProxyAbi, swaprNfpmAbi, swaprRouterAbi } from "./generated-abis.js";
-
-export const erc20Abi = [
-  { type: "function", name: "symbol", stateMutability: "view", inputs: [], outputs: [{ type: "string" }] },
-  { type: "function", name: "decimals", stateMutability: "view", inputs: [], outputs: [{ type: "uint8" }] },
-  {
-    type: "function",
-    name: "balanceOf",
-    stateMutability: "view",
-    inputs: [{ name: "account", type: "address" }],
-    outputs: [{ type: "uint256" }],
-  },
-] as const satisfies Abi;
+export const marketViewAbi = parseAbi([
+  "struct ParentMarketInfo { address id; string marketName; string[] outcomes; address[] wrappedTokens; bytes32 conditionId; bool payoutReported; uint256[] payoutNumerators; }",
+  "struct Question { bytes32 content_hash; address arbitrator; uint32 opening_ts; uint32 timeout; uint32 finalize_ts; bool is_pending_arbitration; uint256 bounty; bytes32 best_answer; bytes32 history_hash; uint256 bond; uint256 min_bond; }",
+  "struct MarketInfo { address id; string marketName; string[] outcomes; ParentMarketInfo parentMarket; uint256 parentOutcome; address collateralToken; address[] wrappedTokens; uint256 outcomesSupply; uint256 lowerBound; uint256 upperBound; bytes32 parentCollectionId; address collateralToken1; address collateralToken2; bytes32 conditionId; bytes32 questionId; uint256 templateId; Question[] questions; bytes32[] questionsIds; bytes32[] baseQuestionsIds; string[] encodedQuestions; bool payoutReported; uint256[] payoutNumerators; }",
+  "function getMarket(address marketFactory, address market) view returns (MarketInfo)",
+]);
+export const marketFactoryAbi = parseAbi(["function collateralToken() view returns (address)"]);

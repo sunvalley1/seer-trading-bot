@@ -1,24 +1,21 @@
 /**
- * The AMM layer Seer outcome tokens actually trade on, per chain.
+ * The exchanges Seer outcome tokens trade on, per chain: addresses and ABIs. src/pools.ts finds the pools of a market, quotes, and
+ * builds swaps with a price limit.
  *
- * Seer itself only mints and burns complete sets; every price comes from one AMM pool per outcome,
- * `outcomeToken x collateral`. Which AMM that is depends on the chain:
- *   - Gnosis (100):   Swapr v3 (Algebra) - no fee tier, `globalState()`, router takes a deadline.
- *   - Optimism (10):  Uniswap v3 - fee tier per pool, `slot0()`, SwapRouter02 (no deadline field).
+ * Seer itself only mints and burns complete sets; every price comes from a pool of one outcome token and one other token.
+ *   - Gnosis (100): Swapr v3 (Algebra). One pool per pair, no fee tier, `globalState()`, the router takes a deadline.
+ *   - Ethereum (1), Optimism (10), Base (8453): Uniswap v3. A pool per fee tier, `slot0()`, SwapRouter02 (no deadline field).
+ *     A few outcomes there trade in a Uniswap v4 pool with Seer's own limit-order hook instead.
  *
- * Address provenance (ethskills rule: never hallucinate an address):
- *   - Gnosis Swapr addresses were verified on Blockscout 2026-09-06/07 (see SWAPR_GNOSIS below).
- *   - Optimism Uniswap v3 addresses were verified on 2026-09-12 by reading the live chain: the factory
- *     returns the real Seer pools (balances match app.seer.pm's own `poolBalance` to the 4th decimal), and
- *     the router/quoter bytecode contains exactly the selectors this file encodes - SwapRouter02's
- *     `exactInputSingle` has NO deadline field, SwapRouter v1's does.
- *   - `npm run verify-dex` re-runs every one of those checks against the live chain.
+ * Where the addresses come from: read off the live chain, never typed from memory. The routers, quoters and position managers
+ * name the factory below as theirs, and the v4 contracts the PoolManager. Optimism's Uniswap v3 addresses hold an unrelated
+ * contract on Base, so code at an address proves nothing. `npm run verify-dex` repeats all of these checks.
  */
-import { isAddressEqual, zeroAddress, type Abi, type Address, type PublicClient } from "viem";
-import type { ChainId } from "./config.js";
+import { parseAbi, type Abi, type Address } from "viem";
+import { chainTime } from "./clock.js";
+import { MAX_TX_GAS, type ChainId } from "./config.js";
 /**
- * Swapr v3 (Algebra) on Gnosis, verified on Blockscout 2026-09-06/07. Kept inline so this repository does not
- * depend on the liquidity-provision code it was split out of.
+ * Swapr v3 (Algebra) on Gnosis, verified on Blockscout on 6 and 7 September 2026.
  */
 const SWAPR_GNOSIS = {
   factory: "0xA0864cCA6E114013AB0e27cbd5B6f4c8947da766", // AlgebraFactory (Swapr v3)
@@ -38,15 +35,50 @@ export interface DexConfig {
   name: string;
   factory: Address;
   router: Address;
-  /** Uniswap QuoterV2 on Optimism; the Algebra Quoter (flat arguments, no fee) on Gnosis. */
-  quoter?: Address;
+  /** Uniswap's QuoterV2; on Gnosis the Algebra Quoter (flat arguments, no fee) */
+  quoter: Address;
   nfpm: Address;
-  /** Uniswap fee tiers to look for, most likely first. Algebra pools have no fee tier. */
+  /** Uniswap fee tiers a pool can have. The order means nothing: the deepest live pool of a pair wins. */
   feeTiers: number[];
   poolUrl: (pool: Address) => string;
+  /** Uniswap v2 factory, read only for an asset's unconditional spot price next to a futarchy proposal */
+  v2Factory?: Address;
+  v4?: V4Contracts;
 }
 
-export const DEXES: Partial<Record<ChainId, DexConfig>> = {
+/** Uniswap v4: all pools live in one contract, and a pool is named by a hash of its key. Read on-chain on 22 December 2026. */
+export interface V4Contracts {
+  poolManager: Address;
+  stateView: Address;
+  quoter: Address;
+  /** takes a plain ERC-20 approval, no Permit2 */
+  router: Address;
+  /** Seer's limit-order hook. Every hooked pool found has it, with the fee and tick spacing of V4_POOL. */
+  hook: Address;
+}
+/** What a hooked pool's key holds besides its two tokens and the hook. */
+export const V4_POOL = { fee: 100, tickSpacing: 60 } as const;
+const V4_ROUTER: Address = "0x00000000000044a361Ae3cAc094c9D1b14Eece97"; // the same on every chain
+
+export const DEXES: Record<ChainId, DexConfig> = {
+  1: {
+    kind: "univ3",
+    name: "Uniswap v3",
+    factory: "0x1F98431c8aD98523631AE4a59f267346ea31F984",
+    router: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45", // SwapRouter02
+    quoter: "0x61fFE014bA17989E743c5F6cB21bF9697530B21e", // QuoterV2
+    nfpm: "0xC36442b4a4522E871399CD717aBDD847Ab11FE88",
+    feeTiers: [100, 500, 3000, 10000], // seen: 0.01% on the markets, 0.05% on the answers of futarchy proposals
+    poolUrl: (p) => "https://app.uniswap.org/explore/pools/ethereum/" + p,
+    v2Factory: "0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f",
+    v4: {
+      poolManager: "0x000000000004444c5dc75cB358380D2e3dE08A90",
+      stateView: "0x7fFE42C4a5DEeA5b0feC41C94C136Cf115597227",
+      quoter: "0x52F0E24D1c21C8A0cB1e5a5dD6198556BD9E1203",
+      router: V4_ROUTER,
+      hook: "0xE10A429d18E90fbD44be3678d2AE1ef3c1691040",
+    },
+  },
   100: {
     kind: "algebra",
     name: "Swapr v3 (Algebra)",
@@ -61,17 +93,41 @@ export const DEXES: Partial<Record<ChainId, DexConfig>> = {
     kind: "univ3",
     name: "Uniswap v3",
     factory: "0x1F98431c8aD98523631AE4a59f267346ea31F984",
-    router: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45", // SwapRouter02: params tuple has no deadline
+    router: "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45", // SwapRouter02
     quoter: "0x61fFE014bA17989E743c5F6cB21bF9697530B21e", // QuoterV2
     nfpm: "0xC36442b4a4522E871399CD717aBDD847Ab11FE88",
-    feeTiers: [100, 500, 3000, 10000], // Seer's Optimism outcome pools are the 0.01% tier
+    feeTiers: [100, 500, 3000, 10000], // seen: 0.01%
     poolUrl: (p) => "https://app.uniswap.org/explore/pools/optimism/" + p,
+    v4: {
+      poolManager: "0x9a13F98Cb987694C9F086b1F5eB990EeA8264Ec3",
+      stateView: "0xc18a3169788F4F75A170290584ECA6395C75Ecdb",
+      quoter: "0x1f3131A13296FB91C90870043742C3CDBFF1A8d7",
+      router: V4_ROUTER,
+      hook: "0x1f78E79C20d1E77526aC21E3651FABFc22035040",
+    },
+  },
+  8453: {
+    kind: "univ3",
+    name: "Uniswap v3",
+    factory: "0x33128a8fC17869897dcE68Ed026d694621f6FDfD",
+    router: "0x2626664c2603336E57B271c5C0b26F421741e481", // SwapRouter02
+    quoter: "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a", // QuoterV2
+    nfpm: "0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1",
+    feeTiers: [100, 500, 3000, 10000], // seen: 0.01% and 0.3%
+    poolUrl: (p) => "https://app.uniswap.org/explore/pools/base/" + p,
+    v4: {
+      poolManager: "0x498581fF718922c3f8e6A244956aF099B2652b2b",
+      stateView: "0xA3c0c9b65baD0b08107Aa264b0f3dB444b867A71",
+      quoter: "0x0d5e0F971ED27FBfF6c2837bf31316121532048D",
+      router: V4_ROUTER,
+      hook: "0x19E8B37E9f4d69927Da1e13e989a2f955ee39040",
+    },
   },
 };
 
 export function getDex(chainId: ChainId): DexConfig {
   const dex = DEXES[chainId];
-  if (!dex) throw new Error("No AMM configured for chain " + chainId + ". Seer trading is set up for Gnosis (100) and Optimism (10).");
+  if (!dex) throw new Error("Seer has no exchange on chain " + chainId + ".");
   return dex;
 }
 
@@ -264,51 +320,11 @@ export const algebraRouterAbi = [
   },
 ] as const satisfies Abi;
 
-/** A router call ready to send, with `recipient` left blank for the sender to fill in with its own address. */
-export interface SwapCall {
-  abi: Abi;
-  functionName: "exactInputSingle" | "exactOutputSingle";
-  args: readonly unknown[];
-}
-
-// Algebra's router refuses a swap mined after its deadline. Legs go out one after another, each waiting for its
-// receipt, so half an hour covers a long multi-leg trade without leaving a signed swap valid for days.
+/** Long enough for a person to confirm it in a browser wallet, short enough that a stuck swap does not go through hours later. */
 const SWAP_DEADLINE_SECONDS = 30 * 60;
-const swapDeadline = () => BigInt(Math.floor(Date.now() / 1000) + SWAP_DEADLINE_SECONDS);
+export const swapDeadline = () => BigInt(Math.floor(chainTime()) + SWAP_DEADLINE_SECONDS);
 
-/** Sell exactly `amountIn` of tokenIn for at least `minOut` of tokenOut, in the call format of this chain's router. */
-export function exactInCall(chainId: ChainId, p: { tokenIn: Address; tokenOut: Address; fee: number; amountIn: bigint; minOut: bigint }): SwapCall {
-  if (getDex(chainId).kind === "algebra") {
-    return {
-      abi: algebraRouterAbi,
-      functionName: "exactInputSingle",
-      args: [{ tokenIn: p.tokenIn, tokenOut: p.tokenOut, recipient: "" as Address, deadline: swapDeadline(), amountIn: p.amountIn, amountOutMinimum: p.minOut, limitSqrtPrice: 0n }],
-    };
-  }
-  return {
-    abi: univ3RouterAbi,
-    functionName: "exactInputSingle",
-    args: [{ tokenIn: p.tokenIn, tokenOut: p.tokenOut, fee: p.fee, recipient: "" as Address, amountIn: p.amountIn, amountOutMinimum: p.minOut, sqrtPriceLimitX96: 0n }],
-  };
-}
-
-/** Buy exactly `amountOut` of tokenOut for at most `maxIn` of tokenIn, in the call format of this chain's router. */
-export function exactOutCall(chainId: ChainId, p: { tokenIn: Address; tokenOut: Address; fee: number; amountOut: bigint; maxIn: bigint }): SwapCall {
-  if (getDex(chainId).kind === "algebra") {
-    return {
-      abi: algebraRouterAbi,
-      functionName: "exactOutputSingle",
-      args: [{ tokenIn: p.tokenIn, tokenOut: p.tokenOut, fee: 0, recipient: "" as Address, deadline: swapDeadline(), amountOut: p.amountOut, amountInMaximum: p.maxIn, limitSqrtPrice: 0n }],
-    };
-  }
-  return {
-    abi: univ3RouterAbi,
-    functionName: "exactOutputSingle",
-    args: [{ tokenIn: p.tokenIn, tokenOut: p.tokenOut, fee: p.fee, recipient: "" as Address, amountOut: p.amountOut, amountInMaximum: p.maxIn, sqrtPriceLimitX96: 0n }],
-  };
-}
-
-/** SwapRouter02 (Uniswap v3, Optimism): the params tuple has NO deadline field. Verified against the bytecode. */
+/** SwapRouter02 (Uniswap v3): the params tuple has NO deadline field. Verified against the bytecode. */
 export const univ3RouterAbi = [
   {
     type: "function",
@@ -354,6 +370,27 @@ export const univ3RouterAbi = [
   },
 ] as const satisfies Abi;
 
+/** SwapRouter02's own way to give a swap a deadline: it refuses the calls inside once the time has passed. */
+export const swapRouter02Abi = parseAbi(["function multicall(uint256 deadline, bytes[] data) payable returns (bytes[])"]);
+
+/** What the routers of both exchanges offer besides swaps: several calls in one, and handing on what they hold, if it is at least so much. */
+export const routerExtrasAbi = parseAbi(["function multicall(bytes[] data) payable returns (bytes[])", "function sweepToken(address token, uint256 amountMinimum, address recipient) payable"]);
+
+/** Uniswap v4: reading a pool, quoting it, and swapping through the V4 router. A quote reverts when the pool cannot fill it. */
+export const v4StateAbi = parseAbi(["function getSlot0(bytes32 poolId) view returns (uint160 sqrtPriceX96, int24 tick, uint24 protocolFee, uint24 lpFee)", "function getLiquidity(bytes32 poolId) view returns (uint128)"]);
+const V4_KEY = "struct PoolKey { address currency0; address currency1; uint24 fee; int24 tickSpacing; address hooks; }";
+export const v4QuoterAbi = parseAbi([
+  V4_KEY,
+  "struct QuoteExactSingleParams { PoolKey poolKey; bool zeroForOne; uint128 exactAmount; bytes hookData; }",
+  "function quoteExactInputSingle(QuoteExactSingleParams params) returns (uint256 amountOut, uint256 gasEstimate)",
+  "function quoteExactOutputSingle(QuoteExactSingleParams params) returns (uint256 amountIn, uint256 gasEstimate)",
+]);
+export const v4RouterAbi = parseAbi([
+  V4_KEY,
+  "function swapExactTokensForTokens(uint256 amountIn, uint256 amountOutMin, bool zeroForOne, PoolKey poolKey, bytes hookData, address receiver, uint256 deadline) payable returns (int256)",
+  "function swapTokensForExactTokens(uint256 amountOut, uint256 amountInMax, bool zeroForOne, PoolKey poolKey, bytes hookData, address receiver, uint256 deadline) payable returns (int256)",
+]);
+
 export const erc20FullAbi = [
   { type: "function", name: "symbol", stateMutability: "view", inputs: [], outputs: [{ type: "string" }] },
   { type: "function", name: "decimals", stateMutability: "view", inputs: [], outputs: [{ type: "uint8" }] },
@@ -380,30 +417,7 @@ export const seerRouterAbi = [
   },
 ] as const satisfies Abi;
 
-// ---------------------------------------------------------------- pool discovery
-
-export interface OutcomePool {
-  index: number;
-  outcome: string;
-  token: Address;
-  symbol: string;
-  pool: Address;
-  /** false when no pool was ever created for this outcome (common for "Invalid") */
-  exists: boolean;
-  fee: number;
-  outcomeIsToken0: boolean;
-  /** collateral per outcome token, from the pool's current sqrt price; undefined if uninitialized */
-  price?: number;
-  liquidity: bigint;
-  /** raw token balances held by the pool contract */
-  outcomeBalance: bigint;
-  collateralBalance: bigint;
-}
-
-function priceFromSqrtX96(sqrtPriceX96: bigint): number {
-  const s = Number(sqrtPriceX96) / 2 ** 96;
-  return s * s;
-}
+// ---------------------------------------------------------------- asking a chain
 
 /**
  * A contract call that reverted told us something true about the chain. A transport that timed out or got
@@ -411,13 +425,22 @@ function priceFromSqrtX96(sqrtPriceX96: bigint): number {
  * a funded market is empty. Public RPCs rate-limit hard when a scan makes hundreds of calls, so the two must
  * never be conflated: reverts are returned to the caller to interpret, transport failures are retried and
  * then thrown.
+ *
+ * Every endpoint of config.ts words a revert as code 3, "execution reverted" (asked on 23 December 2026), and an old contract's
+ * failed check as "invalid opcode". viem also calls a bare "Internal error" (-32603) a revert, so what counts is what the
+ * node said, not viem's name for it. "gas required exceeds" is a no as well, unless that node gives less than a transaction may have.
  */
-function isTransportError(e: unknown): boolean {
-  const name = (e as { name?: string })?.name ?? "";
-  const msg = (e as Error)?.message ?? "";
-  if (/ContractFunctionRevertedError|ContractFunctionZeroDataError|AbiDecodingZeroDataError/.test(name)) return false;
-  if (/reverted|execution reverted|returned no data/i.test(msg) && !/rate ?limit|429|timeout|fetch failed/i.test(msg)) return false;
-  return true;
+export function isTransportError(e: unknown): boolean {
+  const causes: Array<{ name?: string; code?: unknown; details?: string; message?: string; cause?: unknown }> = [];
+  for (let x = e as (typeof causes)[number] | undefined; x && causes.length < 12; x = x.cause as typeof x) causes.push(x);
+  if (/RPC failed after/.test(causes[0]?.message ?? "")) return true;
+  // an answer that is empty or of another shape: whatever stands at this address does not have the function
+  if (causes.some((x) => /ZeroDataError$|^AbiDecoding|^PositionOutOfBounds|^InvalidBytesBoolean/.test(x.name ?? ""))) return false;
+  if (causes.some((x) => x.code === 3)) return false;
+  const node = causes.filter((x) => x.name === "RpcRequestError").map((x) => x.details ?? "");
+  const said = (node.length ? node : causes.map((x) => x.message ?? "")).join(" ");
+  const gas = /gas required exceeds\D{0,20}(\d+)/i.exec(said)?.[1];
+  return gas ? BigInt(gas) < MAX_TX_GAS : !/revert|invalid opcode|InvalidFEOpcode/i.test(said);
 }
 
 export async function withRetry<T>(fn: () => Promise<T>, label: string, attempts = 4): Promise<T> {
@@ -431,294 +454,6 @@ export async function withRetry<T>(fn: () => Promise<T>, label: string, attempts
       await new Promise((r) => setTimeout(r, 250 * 2 ** i));
     }
   }
-  throw new Error(label + ": RPC failed after " + attempts + " attempts - " + ((lastError as Error)?.message ?? "").split("\n")[0]);
-}
-
-/** A read whose revert means "this contract does not answer that", but whose transport failure must not be hidden. */
-async function readOr<T>(fn: () => Promise<T>, fallback: T, label: string): Promise<T> {
-  try {
-    return await withRetry(fn, label);
-  } catch (e) {
-    if (isTransportError(e)) throw e;
-    return fallback;
-  }
-}
-
-/** Finds the outcomeToken/collateral pool for one outcome and reads its current state. */
-export async function readOutcomePool(
-  client: PublicClient,
-  chainId: ChainId,
-  index: number,
-  outcome: string,
-  token: Address,
-  collateral: Address,
-): Promise<OutcomePool> {
-  const dex = getDex(chainId);
-  const symbol = await readOr(() => client.readContract({ address: token, abi: erc20FullAbi, functionName: "symbol" }), "?", "symbol(" + token + ")");
-  const base: OutcomePool = {
-    index,
-    outcome,
-    token,
-    symbol,
-    pool: zeroAddress,
-    exists: false,
-    fee: 0,
-    outcomeIsToken0: false,
-    liquidity: 0n,
-    outcomeBalance: 0n,
-    collateralBalance: 0n,
-  };
-
-  let pool: Address = zeroAddress;
-  let fee = 0;
-  if (dex.kind === "univ3") {
-    for (const tier of dex.feeTiers) {
-      const p = await withRetry(() => client.readContract({ address: dex.factory, abi: univ3FactoryAbi, functionName: "getPool", args: [token, collateral, tier] }), "getPool");
-      if (isAddressEqual(p, zeroAddress)) continue;
-      const liq = await readOr(() => client.readContract({ address: p, abi: univ3PoolAbi, functionName: "liquidity" }), 0n, "liquidity(" + p + ")");
-      // several tiers can exist; keep the one that actually has liquidity, else the first that exists
-      if (isAddressEqual(pool, zeroAddress) || liq > 0n) {
-        pool = p;
-        fee = tier;
-        if (liq > 0n) break;
-      }
-    }
-  } else {
-    const [t0, t1] = token.toLowerCase() < collateral.toLowerCase() ? [token, collateral] : [collateral, token];
-    pool = await withRetry(() => client.readContract({ address: dex.factory, abi: algebraFactoryLookupAbi, functionName: "poolByPair", args: [t0, t1] }), "poolByPair");
-  }
-  if (isAddressEqual(pool, zeroAddress)) return base;
-
-  const t0 = await withRetry(() => client.readContract({ address: pool, abi: univ3PoolAbi, functionName: "token0" }), "token0(" + pool + ")");
-  const liquidity = await withRetry(() => client.readContract({ address: pool, abi: univ3PoolAbi, functionName: "liquidity" }), "liquidity(" + pool + ")");
-  const outcomeBalance = await withRetry(() => client.readContract({ address: token, abi: erc20FullAbi, functionName: "balanceOf", args: [pool] }), "balanceOf(outcome)");
-  const collateralBalance = await withRetry(() => client.readContract({ address: collateral, abi: erc20FullAbi, functionName: "balanceOf", args: [pool] }), "balanceOf(collateral)");
-  const outcomeIsToken0 = isAddressEqual(t0, token);
-
-  let sqrtPriceX96 = 0n;
-  if (dex.kind === "univ3") {
-    const s0 = await withRetry(() => client.readContract({ address: pool, abi: univ3PoolAbi, functionName: "slot0" }), "slot0(" + pool + ")");
-    sqrtPriceX96 = s0[0];
-  } else {
-    const gs = await withRetry(() => client.readContract({ address: pool, abi: algebraPoolStateAbi, functionName: "globalState" }), "globalState(" + pool + ")");
-    sqrtPriceX96 = gs[0];
-  }
-  const p0 = sqrtPriceX96 > 0n ? priceFromSqrtX96(sqrtPriceX96) : undefined;
-  return {
-    ...base,
-    pool,
-    exists: true,
-    fee,
-    outcomeIsToken0,
-    liquidity,
-    outcomeBalance,
-    collateralBalance,
-    price: p0 === undefined ? undefined : outcomeIsToken0 ? p0 : 1 / p0,
-  };
-}
-
-// ---------------------------------------------------------------- activity: what has actually traded
-
-/**
- * What a pool's own event log says has happened in it. This is the honest measure of participation.
- *
- * Seer's "open interest" is complete sets minted times the collateral price: it counts the creator's seed
- * sets, it moves only on a split or a merge, and a trader who swaps collateral straight into a pool leaves it
- * unchanged. A market can carry thousands of dollars of it with nobody but the creator having acted. The
- * Swap events cannot be faked that way: every fill is one, with its size and the address it was filled for.
- */
-export interface PoolActivity {
-  /** the price the pool was initialized at, collateral per outcome token: what the creator seeded */
-  seedPrice?: number;
-  swaps: number;
-  /** swaps that moved collateral INTO the pool (someone bought the outcome) / out of it (someone sold) */
-  buys: number;
-  sells: number;
-  /** collateral moved through the pool by swaps, both directions, in collateral units (18 decimals) */
-  volume: bigint;
-  /** the addresses swaps were filled for (the router passes the trader as recipient) */
-  traders: Set<string>;
-  firstSwapBlock?: bigint;
-  lastSwapBlock?: bigint;
-}
-
-// Uniswap v3 and Algebra emit the same two events with the same parameter types, so one pair of definitions
-// serves both chains (Algebra calls the sqrt price "price"; the topic hash only depends on the types).
-const initializeEvent = {
-  type: "event",
-  name: "Initialize",
-  inputs: [
-    { name: "sqrtPriceX96", type: "uint160", indexed: false },
-    { name: "tick", type: "int24", indexed: false },
-  ],
-} as const;
-const swapEvent = {
-  type: "event",
-  name: "Swap",
-  inputs: [
-    { name: "sender", type: "address", indexed: true },
-    { name: "recipient", type: "address", indexed: true },
-    { name: "amount0", type: "int256", indexed: false },
-    { name: "amount1", type: "int256", indexed: false },
-    { name: "sqrtPriceX96", type: "uint160", indexed: false },
-    { name: "liquidity", type: "uint128", indexed: false },
-    { name: "tick", type: "int24", indexed: false },
-  ],
-} as const;
-
-/**
- * Reads Initialize and Swap events for one pool between two blocks. Public RPCs refuse wide log queries
- * (Optimism's answers "RPC Request failed" past about 10k blocks), so the range is walked in chunks; each
- * chunk is a fast call, and a market a few days old costs a few seconds per pool.
- */
-/** A swap-history scan that ran out of its time budget (a free RPC serves one 10k-block range at a time). */
-export class ScanTimeout extends Error {
-  constructor() {
-    super("the swap history scan ran out of time");
-    this.name = "ScanTimeout";
-  }
-}
-
-export async function poolActivity(
-  client: PublicClient,
-  pool: Address,
-  outcomeIsToken0: boolean,
-  fromBlock: bigint,
-  toBlock: bigint,
-  chunk = 10_000n,
-  /** epoch ms: past it the scan stops with ScanTimeout instead of asking for the next range */
-  deadline?: number,
-): Promise<PoolActivity> {
-  const out: PoolActivity = { swaps: 0, buys: 0, sells: 0, volume: 0n, traders: new Set() };
-  // Providers cap the block range of a log query at different sizes (10k on mainnet.optimism.io, less on some
-  // fallbacks). Start at `chunk` and halve on failure down to 1k, so any endpoint that answers at all is usable.
-  let step = chunk;
-  let from = fromBlock;
-  while (from <= toBlock) {
-    if (deadline !== undefined && Date.now() > deadline) throw new ScanTimeout();
-    const to = from + step - 1n > toBlock ? toBlock : from + step - 1n;
-    let logs;
-    try {
-      logs = await withRetry(() => client.getLogs({ address: pool, events: [initializeEvent, swapEvent], fromBlock: from, toBlock: to }), "getLogs(" + pool + " " + from + "-" + to + ")", 3);
-    } catch (e) {
-      // a provider that caps the range at a handful of blocks (Alchemy's free tier: 10) will never serve this scan;
-      // say so at once instead of halving toward a size that would take thousands of calls
-      if (/up to a \d+ block range|free tier/i.test((e as Error).message ?? "")) throw e;
-      if (step > 1_000n) {
-        step = step / 2n;
-        continue;
-      }
-      throw e;
-    }
-    from = to + 1n;
-    for (const l of logs) {
-      const a = l.args as unknown as { sqrtPriceX96?: bigint; amount0?: bigint; amount1?: bigint; recipient?: Address };
-      if (l.eventName === "Initialize") {
-        if (a.sqrtPriceX96 && a.sqrtPriceX96 > 0n) {
-          const p0 = priceFromSqrtX96(a.sqrtPriceX96);
-          out.seedPrice = outcomeIsToken0 ? p0 : 1 / p0;
-        }
-        continue;
-      }
-      const collateralAmount = (outcomeIsToken0 ? a.amount1 : a.amount0) ?? 0n;
-      out.swaps++;
-      if (collateralAmount > 0n) out.buys++;
-      else out.sells++;
-      out.volume += collateralAmount < 0n ? -collateralAmount : collateralAmount;
-      if (a.recipient) out.traders.add(a.recipient.toLowerCase());
-      if (l.blockNumber !== null) {
-        out.firstSwapBlock ??= l.blockNumber;
-        out.lastSwapBlock = l.blockNumber;
-      }
-    }
-  }
-  return out;
-}
-
-// ---------------------------------------------------------------- quoting
-
-/**
- * Exact-input quote through the chain's quoter. Needs no balance and no allowance, so it is safe to ask for
- * sizes the wallet could not actually afford - that is the point: map the depth curve before sizing anything.
- * Returns 0n when the pool cannot fill the trade at all.
- */
-export async function quoteExactIn(
-  client: PublicClient,
-  chainId: ChainId,
-  tokenIn: Address,
-  tokenOut: Address,
-  amountIn: bigint,
-  fee: number,
-): Promise<bigint> {
-  const dex = getDex(chainId);
-  if (amountIn <= 0n) return 0n;
-  const quoter = dex.quoter;
-  if (!quoter) throw new Error("No verified quoter for " + dex.name + " on chain " + chainId + "; quote by simulating the router instead.");
-  // A revert here is the honest answer "this pool cannot fill that" -> 0. A transport failure is not an
-  // answer at all, and must never be read as "no liquidity": that is how a fundable market looks empty.
-  if (dex.kind === "algebra") {
-    return readOr(
-      async () => {
-        const { result } = await client.simulateContract({ address: quoter, abi: algebraQuoterAbi, functionName: "quoteExactInputSingle", args: [tokenIn, tokenOut, amountIn, 0n] });
-        return result[0];
-      },
-      0n,
-      "quote",
-    );
-  }
-  return readOr(
-    async () => {
-      const { result } = await client.simulateContract({
-        address: quoter,
-        abi: quoterV2Abi,
-        functionName: "quoteExactInputSingle",
-        args: [{ tokenIn, tokenOut, amountIn, fee, sqrtPriceLimitX96: 0n }],
-      });
-      return result[0];
-    },
-    0n,
-    "quote",
-  );
-}
-
-/**
- * Exact-OUTPUT quote: how much `tokenIn` it costs to receive exactly `amountOut` of `tokenOut`. This is what an
- * unwind needs, because a merge wants a precise number of tokens (enough to complete the sets), not a precise
- * spend. Returns 0n when the pool cannot deliver that amount at all.
- */
-export async function quoteExactOut(
-  client: PublicClient,
-  chainId: ChainId,
-  tokenIn: Address,
-  tokenOut: Address,
-  amountOut: bigint,
-  fee: number,
-): Promise<bigint> {
-  const dex = getDex(chainId);
-  if (amountOut <= 0n) return 0n;
-  const quoter = dex.quoter;
-  if (!quoter) throw new Error("No verified quoter for " + dex.name + " on chain " + chainId + "; exact-output quotes are not available there.");
-  if (dex.kind === "algebra") {
-    return readOr(
-      async () => {
-        const { result } = await client.simulateContract({ address: quoter, abi: algebraQuoterAbi, functionName: "quoteExactOutputSingle", args: [tokenIn, tokenOut, amountOut, 0n] });
-        return result[0];
-      },
-      0n,
-      "quoteExactOut",
-    );
-  }
-  return readOr(
-    async () => {
-      const { result } = await client.simulateContract({
-        address: quoter,
-        abi: quoterV2Abi,
-        functionName: "quoteExactOutputSingle",
-        args: [{ tokenIn, tokenOut, amount: amountOut, fee, sqrtPriceLimitX96: 0n }],
-      });
-      return result[0];
-    },
-    0n,
-    "quoteExactOut",
-  );
+  const { message = "", details } = (lastError ?? {}) as { message?: string; details?: string };
+  throw new Error(label + ": RPC failed after " + attempts + " attempts - " + (details || message).split("\n")[0].slice(0, 200));
 }
